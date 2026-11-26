@@ -1,2 +1,3 @@
 rootProject.name = "hal-inject"
 include ':app'
+include ':facetec-inject'
