@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>   // WIPE_CACHE handler
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -477,6 +478,39 @@ static void handle_client(int cfd) {
         } else {
             resp = "ERROR SET_BLOB_RES <w> <h> (0 0 = auto)\n";
         }
+
+    } else if (cmd == "WIPE_CACHE") {
+        // Delete all prepared injection media so the next Export starts clean:
+        //   frame_<slot>.{jpg,nv21,nv12,dim}  — slot-prepared composites
+        //   real_yuv.{nv21,dim}               — cached pre-composite scene
+        //   snap_yuv                           — pending snap trigger
+        //   dump_NNN.{nv21,dim}                — PCE validation dumps
+        //   stats.json                         — accumulated hook stats
+        // Everything else (ctrl_*, daemon.sock, libcam_hook.so) is preserved
+        // so the hook stays loaded and the user doesn't have to re-arm.
+        const char *dir = "/data/local/tmp/hal_inject";
+        DIR *d = opendir(dir);
+        int n_del = 0;
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) != nullptr) {
+                const char *fn = e->d_name;
+                bool del = false;
+                if (strncmp(fn, "frame_", 6) == 0)      del = true;
+                else if (strncmp(fn, "real_yuv", 8) == 0) del = true;
+                else if (strcmp(fn, "snap_yuv") == 0)   del = true;
+                else if (strncmp(fn, "dump_", 5) == 0)  del = true;
+                else if (strcmp(fn, "stats.json") == 0) del = true;
+                if (del) {
+                    std::string path = std::string(dir) + "/" + fn;
+                    if (unlink(path.c_str()) == 0) n_del++;
+                }
+            }
+            closedir(d);
+        }
+        char buf[64];
+        snprintf(buf, sizeof(buf), "OK wiped %d files\n", n_del);
+        resp = buf;
 
     } else if (cmd.size() > 16 && cmd.substr(0, 15) == "SET_CONTENT_PAD") {
         // SET_CONTENT_PAD <0..200> — strength of apply_content_pad in the
