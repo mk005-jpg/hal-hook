@@ -28,18 +28,25 @@ class DaemonBridge {
     var onStatus: ((DaemonStatus) -> Unit)? = null
 
     // ── One-shot command ───────────────────────────────────────────────────────
+    // Each call opens a fresh LocalSocket, writes the command, reads one
+    // line, and closes — the daemon speaks a trivial newline-framed protocol.
+    // The socket MUST close on every exit path (success, exception during
+    // connect, exception during write/read): without a `finally` the fd
+    // leaked on the exception path and 20+ failed Exports would exhaust the
+    // process fd limit, after which even START silently fails.
     private fun send(cmd: String): String {
+        var sock: LocalSocket? = null
         return try {
-            val sock = LocalSocket()
+            sock = LocalSocket()
             sock.connect(LocalSocketAddress(SOCK, LocalSocketAddress.Namespace.FILESYSTEM))
             sock.outputStream.write((cmd + "\n").toByteArray())
             sock.outputStream.flush()
-            val line = BufferedReader(InputStreamReader(sock.inputStream)).readLine() ?: "ERROR no response"
-            sock.close()
-            line
+            BufferedReader(InputStreamReader(sock.inputStream)).readLine() ?: "ERROR no response"
         } catch (e: Exception) {
             Log.e(TAG, "send($cmd): ${e.message}")
             "ERROR ${e.message}"
+        } finally {
+            try { sock?.close() } catch (_: Throwable) {}
         }
     }
 

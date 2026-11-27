@@ -1204,11 +1204,32 @@ static void apply_content_pad(uint8_t *dy, uint32_t dst_stride,
 
     // (b) Laminate specular pinpoints — ~1 per 8000 px at strength=100, Y
     // boost +18..+35 (random). Density + magnitude both scale with strength.
+    //
+    // Positions used to be drawn from the caller's per-frame `rng`, which
+    // made them twinkle at a different (rx,ry) every frame — a real laminate
+    // specular stays fixed to the physical document and only drifts when
+    // the camera moves. The detection surface is: "specular positions have
+    // entropy > physical plausibility". Fix: derive position from a
+    // document-fixed PRNG stream (seeded once per slot) and perturb only the
+    // boost magnitude per frame. Small intra-frame micro-jitter (±1 px) is
+    // left in so neighbouring pixels in the thumbnail path smear naturally.
     const int area = (R.x1 - R.x0) * (R.y1 - R.y0);
     const int n_spec = (area * strength) / 800000;              // ~200 at 1600x1200 strength=100
+    // Slow-drift seed: stable across frames for the same inject slot + region
+    // geometry, but changes when the user swaps slot or moves the frame.
+    uint32_t pos_rng = (uint32_t)(R.x0 ^ (R.x1 << 11) ^ (R.y0 << 7) ^ (R.y1 << 17))
+                     ^ 0xd2b74407u;
+    if (!pos_rng) pos_rng = 0xa5a5a5a5u;
     for (int i = 0; i < n_spec; i++) {
-        int rx = R.x0 + (int)(xr(rng) % (uint32_t)(R.x1 - R.x0));
-        int ry = R.y0 + (int)(xr(rng) % (uint32_t)(R.y1 - R.y0));
+        // document-fixed base position
+        int bx = R.x0 + (int)(xr(pos_rng) % (uint32_t)(R.x1 - R.x0));
+        int by = R.y0 + (int)(xr(pos_rng) % (uint32_t)(R.y1 - R.y0));
+        // sub-pixel per-frame drift (±1 px) so a sensor-noise-matched
+        // detector still sees a believable thermal/mechanical wobble
+        int rx = bx + (int)((xr(rng) & 2u) ? 1 : 0) - (int)((xr(rng) & 1u) ? 1 : 0);
+        int ry = by + (int)((xr(rng) & 2u) ? 1 : 0) - (int)((xr(rng) & 1u) ? 1 : 0);
+        if (rx < R.x0) rx = R.x0; if (rx >= R.x1) rx = R.x1 - 1;
+        if (ry < R.y0) ry = R.y0; if (ry >= R.y1) ry = R.y1 - 1;
         int boost = 18 + (int)((xr(rng) >> 24) & 0x11);         // 18..35
         uint8_t *p = dy + (size_t)ry * dst_stride + rx;
         *p = (uint8_t)clamp255((int)*p + boost);
@@ -1575,14 +1596,20 @@ static void composite_yuv(void *dst,
     (void)is_nv21;   // unused until apply_ccm comes back
 
     // Noise seed: per-frame varying like a real sensor; matched to ambient σ.
+    // The seed is initialized UNCONDITIONALLY — it also drives apply_content_pad
+    // below, and the old `rng = 1` fallback for nstr==0 made the paper-fibre
+    // noise + laminate specular positions bit-identical across consecutive
+    // frames (trivial temporal-correlation detection for a KYC comparing
+    // adjacent captures). nstr still gates the actual noise addition; this
+    // just keeps the PRNG stream non-degenerate when the user wants PAD
+    // without visible YUV grain.
     float lsig = 0.f, csig = 0.f;
-    uint32_t rng = 1;
+    uint32_t rng = ((uint32_t)g_inject_count * 2654435761u)
+                 ^ (uint32_t)(uintptr_t)dy ^ 0x9e3779b9u;
+    if (!rng) rng = 1;
     if (nstr > 0) {
         lsig = amb.sigma * (nstr / 100.0f);
         csig = lsig * 0.6f;
-        rng  = ((uint32_t)g_inject_count * 2654435761u)
-               ^ (uint32_t)(uintptr_t)dy ^ 0x9e3779b9u;
-        if (!rng) rng = 1;
     }
 
     // ── Step 4 + P1: motion-blur PSF + rolling-shutter shear ──────────────

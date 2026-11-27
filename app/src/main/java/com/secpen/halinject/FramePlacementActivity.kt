@@ -979,11 +979,16 @@ class FramePlacementActivity : AppCompatActivity() {
                 // previewComposite aliases docSnap — recycled in finally.
                 captureComposite.recycle()
 
-                // Push the user's live compositor mode. Composite=true = region
-                // overlay + realism passes; false = legacy full-overwrite that
-                // bypasses PRNU/noise/PAD etc. Was hard-coded true — now the
-                // Mode button actually takes effect on the next Export.
-                bridge.setComposite(compositeMode)
+                // Push the user's live compositor mode. Both "Region" and
+                // "Full" keep ctrl_composite=1 so the realism vectors (PRNU,
+                // noise, specular, motion blur, rolling shutter, PAD, WB/CCM)
+                // run in both cases — Full just expresses itself as a
+                // whole-sensor region instead of a user-placed rect. This
+                // mirrors modeBtn's design; the old setComposite(compositeMode)
+                // flipped ctrl_composite=0 after any Export in Full mode,
+                // silently reverting to the legacy no-realism full-overwrite.
+                bridge.setComposite(true)
+                if (!compositeMode) bridge.setRegion(0.5f, 0.5f, 1f, 1f)
                 // Content-PAD is a hook-side flag; the Export is a natural
                 // place to re-push it in case the daemon/hook was restarted
                 // since the user last cycled the button.
@@ -1283,7 +1288,10 @@ class FramePlacementActivity : AppCompatActivity() {
                 bridge.setBlobRes(outW, outH)
                 bridge.setContentPad(contentPadPct)
                 bridge.setYuvWidth(yuvMinWidth)
-                bridge.setComposite(compositeMode)
+                // Same reasoning as exportAndSend: ctrl_composite stays ON in
+                // both modes; Full is expressed as a whole-sensor region.
+                bridge.setComposite(true)
+                if (!compositeMode) bridge.setRegion(0.5f, 0.5f, 1f, 1f)
                 bridge.setNoise(yuvNoisePct)
                 bridge.setMetaSpoof(metaSpoofOn)
             } catch (_: Throwable) {}
@@ -1309,8 +1317,19 @@ class FramePlacementActivity : AppCompatActivity() {
         val oldGuide = frameCanvas.guideBmp
         frameCanvas.restoreState(newDoc, newBg, newFlash, rect = null)
         if (newGuide != null) frameCanvas.setGuide(newGuide) else frameCanvas.clearGuide()
-        // Recycle previous bitmaps AFTER the swap so onDraw never sees a
-        // recycled pointer (same pattern as resetSlot).
+        // CRITICAL: before recycling the previous bitmaps, update the slot map
+        // so slots[slot].doc/bg/flash don't still point at the about-to-be-
+        // recycled pointers. Otherwise tapping the same slot button fires
+        // switchSlot(s), its `s != slot` guard skips saveCanvasToSlot, and it
+        // calls restoreState with the recycled bitmap → the next onDraw hits
+        // Canvas.drawBitmap with a recycled bitmap → IllegalStateException
+        // (confirmed finding, bitmap-recycle-race). resetSlot does the same
+        // null-then-recycle dance (line ~665) — loadTarget now matches it.
+        slots[slot]?.let { st ->
+            if (st.doc   === oldDoc)   st.doc   = newDoc
+            if (st.bg    === oldBg)    st.bg    = newBg
+            if (st.flash === oldFlash) st.flash = newFlash
+        }
         if (oldDoc   != null && oldDoc   != newDoc)   oldDoc.recycle()
         if (oldBg    != null && oldBg    != newBg)    oldBg.recycle()
         if (oldFlash != null && oldFlash != newFlash) oldFlash.recycle()

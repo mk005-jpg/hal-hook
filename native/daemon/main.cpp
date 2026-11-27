@@ -499,6 +499,13 @@ static void handle_client(int cfd) {
                 const char *fn = e->d_name;
                 bool del = false;
                 if (strncmp(fn, "frame_", 6) == 0)      del = true;
+                // frame.{jpg,nv21,nv12,dim} from SET_IMAGE (MainActivity's
+                // Pick-image path): the comment above promised "ALL prepared
+                // injection media", but only the frame_<slot>.* variant was
+                // being hit, so a wipe left the SET_IMAGE preload behind
+                // and slot_jpeg()/slot_yuv_paths() in the hook fell back to
+                // it on the next capture — injecting the stale image.
+                else if (strncmp(fn, "frame.", 6) == 0)   del = true;
                 else if (strncmp(fn, "real_yuv", 8) == 0) del = true;
                 else if (strcmp(fn, "snap_yuv") == 0)   del = true;
                 else if (strncmp(fn, "dump_", 5) == 0)  del = true;
