@@ -144,6 +144,18 @@ class DaemonBridge {
     fun setRegion(cx: Float, cy: Float, w: Float, h: Float): Boolean =
         send("SET_REGION $cx $cy $w $h").startsWith("OK")
 
+    // Ask the daemon (root) to mirror the current slot's frame_<slot>.jpg
+    // to an app-readable path (chowned to the halinject uid). Returns the
+    // size in bytes on success, or -1 on failure. The WebView KYC flow
+    // polls this to refresh the canvas stream that overrides getUserMedia.
+    fun webviewFrame(dstPath: String): Int {
+        val r = send("WEBVIEW_FRAME $dstPath")
+        if (!r.startsWith("OK ")) return -1
+        // "OK <bytes> slot=<slot>"
+        val tail = r.removePrefix("OK ").trim().substringBefore(' ')
+        return tail.toIntOrNull() ?: -1
+    }
+
     fun setRegionAuto(cx: Float, cy: Float, size: Float): Boolean =
         send("SET_REGION $cx $cy $size").startsWith("OK")
 

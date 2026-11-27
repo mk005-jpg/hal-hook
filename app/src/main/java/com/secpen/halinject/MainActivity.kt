@@ -124,7 +124,14 @@ class MainActivity : AppCompatActivity() {
         val btnPlaceFrame = button("Place Frame (Advanced)") {
             startActivity(Intent(this, FramePlacementActivity::class.java))
         }
-        root.addView(card(ivPreview, tvImagePath, btnPick, btnPlaceFrame))
+        // Launches the in-app WebView KYC driver: operator pastes a URL,
+        // frame_inject.js replaces getUserMedia with a canvas stream fed
+        // from the active slot JPEG (mirrored by the daemon's WEBVIEW_FRAME
+        // handler). Complements the HAL path for browser-based KYC flows.
+        val btnWebView = button("WebView KYC (URL)") {
+            startActivity(Intent(this, WebViewKycActivity::class.java))
+        }
+        root.addView(card(ivPreview, tvImagePath, btnPick, btnPlaceFrame, btnWebView))
 
         // YUV (back-camera video / liveness) injection control.
         // BLOB still-capture is always injected; YUV must be opted in because

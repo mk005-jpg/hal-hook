@@ -620,6 +620,89 @@ static void handle_client(int cfd) {
             resp = "ERROR SET_CONTENT_PAD <0..200>\n";
         }
 
+    } else if (cmd_is("WEBVIEW_FRAME")) {
+        // WEBVIEW_FRAME <dst_path>
+        //   Mirror the currently-active slot's JPEG (frame_<slot>.jpg) to
+        //   <dst_path> and chown it to the halinject app's uid so the
+        //   WebView Activity can read it without root. Used by the WebView-
+        //   based KYC flow (WebViewKycActivity) which overrides getUserMedia
+        //   and feeds a canvas stream from this file into WebRTC.
+        //
+        //   Why we don't ship the JPEG inline over the socket: a 4032×3024
+        //   BLOB is ~1-2 MB and the daemon's recv buffer is 512 B. File-
+        //   copy + chown is simple, cheap, and reuses the slot pipeline.
+        std::string dst = cmd.substr(14);
+        while (!dst.empty() && dst[0] == ' ') dst.erase(0, 1);
+        // Reject obvious junk: empty, relative, directory traversal, or
+        // overlong. The daemon is root so a bad dst would write anywhere.
+        if (dst.empty() || dst[0] != '/' || dst.find("..") != std::string::npos
+            || dst.size() > 512) {
+            resp = "ERROR WEBVIEW_FRAME <abs_dst>\n";
+        } else {
+            // Read active slot.
+            std::string slot;
+            {
+                int fd = open(CTRL_SLOT, O_RDONLY);
+                if (fd >= 0) {
+                    char b[16] = {};
+                    read(fd, b, sizeof(b) - 1);
+                    close(fd);
+                    for (int i = 0; b[i]; ++i) if (b[i] == '\n' || b[i] == '\r') b[i] = 0;
+                    slot = b;
+                }
+            }
+            if (slot.empty()) slot = "idfront";
+            std::string src = "/data/local/tmp/hal_inject/frame_" + slot + ".jpg";
+            // Copy + chown atomically via a .tmp + rename so the reader
+            // never sees a short/empty file.
+            std::string tmp = dst + ".tmp";
+            int sfd = open(src.c_str(), O_RDONLY);
+            if (sfd < 0) {
+                resp = "ERROR no slot frame\n";
+            } else {
+                int dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (dfd < 0) {
+                    close(sfd);
+                    resp = "ERROR open dst\n";
+                } else {
+                    char buf[16384];
+                    ssize_t r;
+                    bool ok = true;
+                    size_t total = 0;
+                    while ((r = read(sfd, buf, sizeof(buf))) > 0) {
+                        ssize_t w = write(dfd, buf, r);
+                        if (w != r) { ok = false; break; }
+                        total += (size_t)w;
+                    }
+                    close(sfd);
+                    close(dfd);
+                    if (ok && total > 0) {
+                        // chown to the halinject app so its process can
+                        // read the mirror. SELinux still applies, but
+                        // this path lives in the app's getExternalFilesDir
+                        // (labelled media_rw_data_file), so the app can
+                        // open it with its own context.
+                        if (g_app_uid != (uid_t)-1) {
+                            chown(tmp.c_str(), g_app_uid, g_app_uid);
+                        }
+                        if (rename(tmp.c_str(), dst.c_str()) == 0) {
+                            char okbuf[64];
+                            snprintf(okbuf, sizeof(okbuf),
+                                     "OK %zu bytes slot=%s\n",
+                                     total, slot.c_str());
+                            resp = okbuf;
+                        } else {
+                            unlink(tmp.c_str());
+                            resp = "ERROR rename failed\n";
+                        }
+                    } else {
+                        unlink(tmp.c_str());
+                        resp = "ERROR copy failed\n";
+                    }
+                }
+            }
+        }
+
     } else if (cmd_is("SET_REGION")) {
         // SET_REGION <cx> <cy> <w> <h>   — manual-aspect region (4 floats, 0..1 normalized to sensor)
         // SET_REGION <cx> <cy> <size>    — auto-aspect region (3 floats: size is rect-H fraction, hook derives W from source aspect)
