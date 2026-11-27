@@ -58,6 +58,8 @@
 #define CTRL_FMT     "/data/local/tmp/hal_inject/ctrl_fmt"    // "nv21"(default)/"nv12"
 #define CTRL_REGION  "/data/local/tmp/hal_inject/ctrl_region" // "cx cy [w h|size]" normalized; app sets this from Place-Frame placement
 #define CTRL_COMPOSITE "/data/local/tmp/hal_inject/ctrl_composite" // "1"=Step-1 region composite (ON by default), else legacy full-overwrite
+#define CTRL_META_SPOOF "/data/local/tmp/hal_inject/ctrl_meta_spoof" // "1" = rewrite SENSOR_EXPOSURE_TIME + SENSOR_SENSITIVITY per CaptureResult; absent/"0" = passthrough. Hook reads this each frame.
+#define CTRL_NOISE   "/data/local/tmp/hal_inject/ctrl_noise"  // Hook-side YUV PRNU-match strength %, 0..200; separate from captureNoisePct which bakes into BLOB.
 #define BPF_OBJ      "/data/local/tmp/hal_inject/cam_track.bpf.o"
 #define CAM_INJECTOR "/data/local/tmp/hal_inject/cam_injector"
 // cameraserver runs in the [system] section's ISOLATED linker namespace, whose
@@ -511,6 +513,38 @@ static void handle_client(int cfd) {
         char buf[64];
         snprintf(buf, sizeof(buf), "OK wiped %d files\n", n_del);
         resp = buf;
+
+    } else if (cmd.size() > 15 && cmd.substr(0, 14) == "SET_META_SPOOF") {
+        // SET_META_SPOOF 0|1 — toggle the hook's rewrite of
+        // SENSOR_EXPOSURE_TIME + SENSOR_SENSITIVITY in each CaptureResult.
+        // OFF by default to preserve real AE/ISO telemetry for KYCs that
+        // only read it for UI brightness hints. The hook re-reads this
+        // file every frame, so flipping it takes effect immediately.
+        std::string v = cmd.substr(15);
+        while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+        if (v == "0" || v == "1") {
+            write_file(CTRL_META_SPOOF, v.c_str());
+        } else {
+            resp = "ERROR SET_META_SPOOF 0|1\n";
+        }
+
+    } else if (cmd.size() > 10 && cmd.substr(0, 9) == "SET_NOISE") {
+        // SET_NOISE <0..200> — YUV sensor-noise MATCH strength percent.
+        // Separate from BLOB-bake captureNoisePct (addSensorNoise) which
+        // only affects the still JPEG. This one drives the hook's live
+        // Immerkaer-match compositor path on YUV streams.
+        std::string v = cmd.substr(10);
+        while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+        bool ok = !v.empty() && v.size() <= 3;
+        for (char c : v) if (c < '0' || c > '9') { ok = false; break; }
+        if (ok) {
+            int n = std::atoi(v.c_str());
+            if (n > 200) n = 200;
+            char buf[8]; snprintf(buf, sizeof(buf), "%d", n);
+            write_file(CTRL_NOISE, buf);
+        } else {
+            resp = "ERROR SET_NOISE <0..200>\n";
+        }
 
     } else if (cmd.size() > 16 && cmd.substr(0, 15) == "SET_CONTENT_PAD") {
         // SET_CONTENT_PAD <0..200> — strength of apply_content_pad in the

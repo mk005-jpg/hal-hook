@@ -64,6 +64,14 @@ class FramePlacementActivity : AppCompatActivity() {
     private var cropRadiusPct = 3.71f
     private var captureNoisePct = 100   // BLOB still sensor-noise strength %; 0 = off
     private var contentPadPct   = 0     // Content-PAD strength %; defeats FaceTec/IDnow "digital screen" detector. 0 = off.
+    // YUV compositor PRNU-match strength %; drives the hook's live
+    // Immerkaer-match path, DISTINCT from captureNoisePct (BLOB bake only).
+    // 0 = off, ~100 = natural match. See CTRL_NOISE in libcam_hook.cpp.
+    private var yuvNoisePct     = 100
+    // Metadata spoof toggle — flips ctrl_meta_spoof so the hook rewrites
+    // SENSOR_EXPOSURE_TIME (10 ms) + SENSOR_SENSITIVITY (ISO 200) in each
+    // CaptureResult. OFF by default: see DaemonBridge.setMetaSpoof.
+    private var metaSpoofOn     = false
     private var yuvMinWidth     = 640   // ctrl_yuv — min YUV stream width the hook injects on. 0 = YUV off. BLOB inject is unaffected.
     // compositeMode now means: true = inject at the USER'S placement region
     // (with all realism passes); false = inject the WHOLE frame (same realism
@@ -413,6 +421,51 @@ class FramePlacementActivity : AppCompatActivity() {
         lockResRow.addView(modeBtn)
         lockResRow.addView(wipeBtn)
         root.addView(lockResRow, LinearLayout.LayoutParams(-1, -2))
+
+        // Row 2b — anti-detection vectors that live in the HAL hook and don't
+        // ride the Export path (so they need their own push-on-change, like
+        // PAD does). Meta: toggles SENSOR_EXPOSURE_TIME + SENSITIVITY rewrite
+        // in each CaptureResult. YUV-Noise: live PRNU-match strength on YUV
+        // streams (separate vector from the BLOB-bake "Noise" button in Row 1
+        // — that one only touches the still JPEG).
+        val antiDetectRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val metaBtn = Button(this).apply {
+            text = if (metaSpoofOn) "Meta: SPOOF" else "Meta: real"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor(if (metaSpoofOn) "#ad1457" else "#455a64"))
+            setOnClickListener {
+                metaSpoofOn = !metaSpoofOn
+                text = if (metaSpoofOn) "Meta: SPOOF" else "Meta: real"
+                setBackgroundColor(Color.parseColor(if (metaSpoofOn) "#ad1457" else "#455a64"))
+                Thread { bridge.setMetaSpoof(metaSpoofOn) }.start()
+                tvStatus.text = if (metaSpoofOn)
+                    "Meta spoof ON — SENSOR_EXPOSURE_TIME=10ms, ISO=200 on every CaptureResult"
+                    else "Meta spoof OFF — real AE/ISO pass through to the SDK"
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(2, 0, 2, 4) }
+        }
+        val yuvNoiseBtn = Button(this).apply {
+            text = if (yuvNoisePct > 0) "YUV-N: ${yuvNoisePct}%" else "YUV-N: off"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#4527a0"))
+            setOnClickListener {
+                // Same cadence as PAD — 0/40/60/100/150. 100 = match 1:1 to
+                // the real scene's measured sigma (Immerkaer window on the
+                // pre-overwrite pixels). >100 exaggerates for PCE viz.
+                val steps = intArrayOf(0, 40, 60, 100, 150)
+                val i = steps.indexOf(yuvNoisePct)
+                yuvNoisePct = steps[(if (i < 0) 0 else i + 1) % steps.size]
+                text = if (yuvNoisePct > 0) "YUV-N: ${yuvNoisePct}%" else "YUV-N: off"
+                Thread { bridge.setNoise(yuvNoisePct) }.start()
+                tvStatus.text = if (yuvNoisePct > 0)
+                    "YUV noise match: ${yuvNoisePct}% (Immerkaer-matched grain on YUV composite)"
+                    else "YUV noise match: off (clean composite region on YUV path)"
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(2, 0, 2, 4) }
+        }
+        antiDetectRow.addView(metaBtn)
+        antiDetectRow.addView(yuvNoiseBtn)
+        root.addView(antiDetectRow, LinearLayout.LayoutParams(-1, -2))
 
         // Row 3a: name a target profile and save the current capture dimensions under it.
         val targetSaveRow = LinearLayout(this).apply {
@@ -935,6 +988,11 @@ class FramePlacementActivity : AppCompatActivity() {
                 // place to re-push it in case the daemon/hook was restarted
                 // since the user last cycled the button.
                 bridge.setContentPad(contentPadPct)
+                // Same reasoning for the other hook-side vectors that don't
+                // ride the Export payload itself but need to be live for the
+                // next capture: YUV noise match + metadata spoof toggle.
+                bridge.setNoise(yuvNoisePct)
+                bridge.setMetaSpoof(metaSpoofOn)
                 // Same reasoning for the BLOB rescale target.
                 bridge.setBlobRes(outW, outH)
                 val ok = bridge.setSlotImage(slot, yuvJpeg.absolutePath, blobJpeg.absolutePath)
@@ -1061,6 +1119,8 @@ class FramePlacementActivity : AppCompatActivity() {
             .put("yuvMinWidth", yuvMinWidth)
             .put("compositeMode", compositeMode)
             .put("contentPad", contentPadPct)
+            .put("yuvNoisePct", yuvNoisePct)
+            .put("metaSpoofOn", metaSpoofOn)
             .put("lock", if (::frameCanvas.isInitialized) frameCanvas.lockAspect else true)
         val vw = if (::frameCanvas.isInitialized) frameCanvas.width.toFloat() else 0f
         val vh = if (::frameCanvas.isInitialized) frameCanvas.height.toFloat() else 0f
@@ -1093,6 +1153,8 @@ class FramePlacementActivity : AppCompatActivity() {
         contentPadPct   = o.optInt("contentPad", contentPadPct)
         yuvMinWidth     = o.optInt("yuvMinWidth", yuvMinWidth)
         compositeMode   = o.optBoolean("compositeMode", compositeMode)
+        yuvNoisePct     = o.optInt("yuvNoisePct", yuvNoisePct)
+        metaSpoofOn     = o.optBoolean("metaSpoofOn", metaSpoofOn)
         frameCanvas.lockAspect = o.optBoolean("lock", frameCanvas.lockAspect)
         val slotJson = o.optJSONObject("slots") ?: JSONObject()
         val vw = frameCanvas.width.toFloat(); val vh = frameCanvas.height.toFloat()
@@ -1164,6 +1226,8 @@ class FramePlacementActivity : AppCompatActivity() {
             .put("contentPad", contentPadPct)
             .put("yuvMinWidth", yuvMinWidth)
             .put("compositeMode", compositeMode)
+            .put("yuvNoisePct", yuvNoisePct)
+            .put("metaSpoofOn", metaSpoofOn)
             // Which slot was active when the user saved — restored on load.
             .put("slot", slot)
         // Record the ACTUAL placement rect (not just the dashed guide): this
@@ -1210,6 +1274,8 @@ class FramePlacementActivity : AppCompatActivity() {
         contentPadPct   = o.optInt("contentPad",  contentPadPct)
         yuvMinWidth     = o.optInt("yuvMinWidth", yuvMinWidth)
         compositeMode   = o.optBoolean("compositeMode", compositeMode)
+        yuvNoisePct     = o.optInt("yuvNoisePct", yuvNoisePct)
+        metaSpoofOn     = o.optBoolean("metaSpoofOn", metaSpoofOn)
         frameCanvas.lockAspect = o.optBoolean("lock", frameCanvas.lockAspect)
         // Push the hook-side knobs the daemon cares about right away.
         Thread {
@@ -1218,6 +1284,8 @@ class FramePlacementActivity : AppCompatActivity() {
                 bridge.setContentPad(contentPadPct)
                 bridge.setYuvWidth(yuvMinWidth)
                 bridge.setComposite(compositeMode)
+                bridge.setNoise(yuvNoisePct)
+                bridge.setMetaSpoof(metaSpoofOn)
             } catch (_: Throwable) {}
         }.start()
         // Switch to the saved slot BEFORE loading bitmaps, so the current

@@ -81,6 +81,26 @@ class DaemonBridge {
     fun setContentPad(percent: Int): Boolean =
         send("SET_CONTENT_PAD ${percent.coerceIn(0, 200)}").startsWith("OK")
 
+    // Metadata spoof: when ON, the hook overwrites SENSOR_EXPOSURE_TIME +
+    // SENSOR_SENSITIVITY in every delivered CaptureResult with fixed,
+    // scene-consistent values (10 ms / ISO 200). Defeats SDKs that
+    // cross-reference reported ISO/exposure against the apparent brightness
+    // of the injected frame. Timestamp is intentionally never spoofed —
+    // altering it breaks AE loops and our own imu-window correlation.
+    // OFF by default; some KYCs read exposure for UI brightness hints only,
+    // and the fixed value would show a subtle inconsistency there.
+    fun setMetaSpoof(on: Boolean): Boolean =
+        send("SET_META_SPOOF ${if (on) 1 else 0}").startsWith("OK")
+
+    // YUV sensor-noise MATCH strength %. The hook measures the real scene's
+    // sigma via Immerkaer on the pre-overwrite pixels and reinjects matched
+    // grain into the overwritten region. NOT the same as captureNoisePct —
+    // that one bakes a single pass of grain into the uploaded BLOB JPEG
+    // only. This one drives the live YUV compositor path. 0 = off, 100 =
+    // match 1:1, >100 = exaggerate (PCE visualization).
+    fun setNoise(percent: Int): Boolean =
+        send("SET_NOISE ${percent.coerceIn(0, 200)}").startsWith("OK")
+
     // Force a specific BLOB rescale target (w=0 and/or h=0 → AUTO: hook matches
     // the KYC-negotiated stream dims at return-time). Written through to
     // ctrl_blob_res_w / _h so the hook picks it up on its next BLOB.
