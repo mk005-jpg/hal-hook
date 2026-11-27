@@ -58,6 +58,11 @@ class FramePlacementActivity : AppCompatActivity() {
     // CAPTURE fill — zoom of the WHOLE image over the cover scale that fills the frame.
     // 100% = exact cover (the whole image fills the screen, only aspect overflow is cropped);
     // >100 zooms in (crops more), <100 pulls back (letterbox). Tunable per target.
+    // Kept only for backward compatibility with older saved profiles that
+    // carry a "fill" field — nothing in the capture path reads this anymore
+    // since placement is driven by the Place-Frame rect directly. The Fill
+    // button and the dead composeCaptureLandscape() code were removed as
+    // part of the confirmed-finding #10 cleanup.
     private var captureFillPct = 100
     // Corner-radius dial for the cropped doc (percent of width). 0 = sharp.
     // ISO 7810 ID-1 spec: 3.18 mm / 85.6 mm = 3.71% — real cards use this.
@@ -81,7 +86,9 @@ class FramePlacementActivity : AppCompatActivity() {
     // shot noise, specular, motion blur, rolling shutter, content-PAD, WB/CCM)
     // still apply, they just paint the whole sensor instead of a rect.
     private var compositeMode   = true
-    private lateinit var captureFillBtn: Button
+    // captureFillBtn removed — the button cycled captureFillPct but no code
+    // on the capture path read it (the hook does rescaling independently),
+    // so the "Capture fill 100% — tap Export ▶ to apply" status was a lie.
 
     // CAPTURE output resolution (the still JPEG written into the BLOB). 1920×1080 is the
     // landscape still Wise/Veriff use; tunable per target via the Res button.
@@ -203,19 +210,6 @@ class FramePlacementActivity : AppCompatActivity() {
             }
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(2, 0, 2, 4) }
         }
-        captureFillBtn = Button(this).apply {
-            text = "Fill: ${captureFillPct}%"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#00838f"))
-            setOnClickListener {
-                val steps = intArrayOf(100, 110, 120, 130, 90)
-                val i = steps.indexOf(captureFillPct)
-                captureFillPct = steps[(if (i < 0) 2 else i + 1) % steps.size]
-                text = "Fill: ${captureFillPct}%"
-                tvStatus.text = "Capture fill ${captureFillPct}% — tap Export ▶ to apply"
-            }
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(2, 0, 2, 4) }
-        }
         val noiseBtn = Button(this).apply {
             text = if (captureNoisePct > 0) "Noise: ${captureNoisePct}%" else "Noise: off"
             setTextColor(Color.WHITE)
@@ -260,7 +254,7 @@ class FramePlacementActivity : AppCompatActivity() {
                 val i = steps.indexOf(contentPadPct)
                 contentPadPct = steps[(if (i < 0) 0 else i + 1) % steps.size]
                 text = if (contentPadPct > 0) "PAD: ${contentPadPct}%" else "PAD: off"
-                Thread { bridge.setContentPad(contentPadPct) }.start()
+                pushAsync("Content-PAD") { bridge.setContentPad(contentPadPct) }
                 tvStatus.text = "Content-PAD: " + (if (contentPadPct > 0)
                     "${contentPadPct}% (fibre + specular on inject region)"
                     else "off (clean injected pixels)")
@@ -269,7 +263,6 @@ class FramePlacementActivity : AppCompatActivity() {
         }
         ctrlRow.addView(rotBtn)
         ctrlRow.addView(captureRotBtn)
-        ctrlRow.addView(captureFillBtn)
         ctrlRow.addView(noiseBtn)
         ctrlRow.addView(radiusBtn)
         ctrlRow.addView(padBtn)
@@ -320,7 +313,7 @@ class FramePlacementActivity : AppCompatActivity() {
                 text = resLabel()
                 // Push override to the daemon so even old ctrl files get
                 // overwritten (zeros = "auto", hook falls back to stream dims).
-                Thread { bridge.setBlobRes(outW, outH) }.start()
+                pushAsync("Capture res") { bridge.setBlobRes(outW, outH) }
                 tvStatus.text = if (outW == 0 || outH == 0)
                     "Capture res: AUTO — hook matches KYC's negotiated stream dims"
                     else "Capture res ${outW}×${outH} — tap Export ▶ to apply"
@@ -339,7 +332,7 @@ class FramePlacementActivity : AppCompatActivity() {
             setOnClickListener {
                 outW = 0; outH = 0
                 resBtn.text = resLabel()
-                Thread { bridge.setBlobRes(0, 0) }.start()
+                pushAsync("Capture res reset") { bridge.setBlobRes(0, 0) }
                 tvStatus.text = "Capture res reset to AUTO — hook matches KYC stream dims"
             }
             layoutParams = LinearLayout.LayoutParams(0, -2, 0.5f).apply { setMargins(2, 0, 2, 4) }
@@ -358,7 +351,7 @@ class FramePlacementActivity : AppCompatActivity() {
                 val i = steps.indexOf(yuvMinWidth)
                 yuvMinWidth = steps[(if (i < 0) 0 else i + 1) % steps.size]
                 text = yuvLabel()
-                Thread { bridge.setYuvWidth(yuvMinWidth) }.start()
+                pushAsync("YUV width") { bridge.setYuvWidth(yuvMinWidth) }
                 tvStatus.text = if (yuvMinWidth == 0)
                     "YUV inject: OFF (BLOB inject still runs)"
                     else "YUV inject: streams >= ${yuvMinWidth}px wide"
@@ -437,7 +430,7 @@ class FramePlacementActivity : AppCompatActivity() {
                 metaSpoofOn = !metaSpoofOn
                 text = if (metaSpoofOn) "Meta: SPOOF" else "Meta: real"
                 setBackgroundColor(Color.parseColor(if (metaSpoofOn) "#ad1457" else "#455a64"))
-                Thread { bridge.setMetaSpoof(metaSpoofOn) }.start()
+                pushAsync("Meta spoof") { bridge.setMetaSpoof(metaSpoofOn) }
                 tvStatus.text = if (metaSpoofOn)
                     "Meta spoof ON — SENSOR_EXPOSURE_TIME=10ms, ISO=200 on every CaptureResult"
                     else "Meta spoof OFF — real AE/ISO pass through to the SDK"
@@ -456,7 +449,7 @@ class FramePlacementActivity : AppCompatActivity() {
                 val i = steps.indexOf(yuvNoisePct)
                 yuvNoisePct = steps[(if (i < 0) 0 else i + 1) % steps.size]
                 text = if (yuvNoisePct > 0) "YUV-N: ${yuvNoisePct}%" else "YUV-N: off"
-                Thread { bridge.setNoise(yuvNoisePct) }.start()
+                pushAsync("YUV noise") { bridge.setNoise(yuvNoisePct) }
                 tvStatus.text = if (yuvNoisePct > 0)
                     "YUV noise match: ${yuvNoisePct}% (Immerkaer-matched grain on YUV composite)"
                     else "YUV noise match: off (clean composite region on YUV path)"
@@ -1066,6 +1059,17 @@ class FramePlacementActivity : AppCompatActivity() {
         runOnUiThread { if (!isFinishing && !isDestroyed) block() }
     }
 
+    // Run a bridge call on a background thread; only touch tvStatus on
+    // FAILURE so the caller's pre-set success message stays when things
+    // work. Fixes the confirmed finding where fire-and-forget set*() calls
+    // made the UI claim "Content-PAD: 100%" even with the daemon down.
+    private fun pushAsync(label: String, call: () -> Boolean) {
+        Thread {
+            val ok = try { call() } catch (_: Throwable) { false }
+            if (!ok) safeUi { tvStatus.text = "⚠ $label failed — daemon down?" }
+        }.start()
+    }
+
     // ─── Session persistence (auto-save / restore across activity exit) ─────────
     // Writes each loaded bitmap as a JPEG into cacheDir with a slot-keyed name,
     // and records placement + capture settings into SharedPreferences. No user
@@ -1409,7 +1413,6 @@ class FramePlacementActivity : AppCompatActivity() {
     private fun updateControlLabels() {
         rotBtn.text = "Preview: ${rotDeg}°"
         captureRotBtn.text = "Capture: ${captureRot}°"
-        captureFillBtn.text = "Fill: ${captureFillPct}%"
         resBtn.text = resLabel()
         lockBtn.text = if (frameCanvas.lockAspect) "Aspect: LOCK" else "Aspect: FREE"
     }
@@ -1614,23 +1617,10 @@ class FramePlacementActivity : AppCompatActivity() {
         null
     }
 
-    private fun composeCaptureLandscape(imgIn: Bitmap, rotDeg: Int, fill: Float,
-                                        w: Int, h: Int): Bitmap {
-        val img = if (rotDeg % 360 != 0) {
-            val m = Matrix().apply { postRotate(rotDeg.toFloat()) }
-            Bitmap.createBitmap(imgIn, 0, 0, imgIn.width, imgIn.height, m, true)
-        } else imgIn
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val cv = Canvas(out)
-        cv.drawColor(Color.parseColor("#20242b"))
-        val s = maxOf(w.toFloat() / img.width, h.toFloat() / img.height) * fill   // cover × zoom
-        val dw = img.width * s; val dh = img.height * s
-        val left = (w - dw) / 2f; val top = (h - dh) / 2f
-        cv.drawBitmap(img, null, RectF(left, top, left + dw, top + dh),
-            Paint(Paint.FILTER_BITMAP_FLAG))
-        if (img !== imgIn) img.recycle()
-        return out
-    }
+    // composeCaptureLandscape() deleted — was the only reader of captureFillPct
+    // but had no call sites of its own. The hook does its own BLOB rescale at
+    // the Camera3Stream::returnBuffer boundary, so this duplicate app-side
+    // compositor was never wired in. See confirmed-finding #10.
 
     // Stamp the saved still (BLOB) with Pixel 7a camera EXIF so a verifier that reads
     // image metadata sees a genuine-looking on-device capture — Bitmap.compress emits

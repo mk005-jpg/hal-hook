@@ -616,10 +616,26 @@ static void read_nv21_dim(const char *path, uint32_t *w, uint32_t *h) {
 
 #include "jpeg_rescale.h"
 
-// Read ctrl_blob_res_w / _h; return 0 (use stream dims) if absent. Lets the
-// user override the auto-match via the app's "Res" button.
+// Read the BLOB resolution override. The daemon writes BOTH an atomic
+// combined file (ctrl_blob_res, "WxH" via write-to-tmp + rename) AND the
+// legacy ctrl_blob_res_w / _h pair. We prefer the atomic form so a mid-
+// write race between the daemon's two legacy writes and the hook's read
+// can't hand us a (W_new, H_old) pair. Legacy fallback stays so older
+// daemon binaries still work during a staged rollout.
 static void read_blob_res_override(int *ow, int *oh) {
     *ow = 0; *oh = 0;
+    int fd = open(CTRL_DIR "/ctrl_blob_res", O_RDONLY);
+    if (fd >= 0) {
+        char b[32] = {};
+        read(fd, b, sizeof(b) - 1);
+        close(fd);
+        int w = 0, h = 0;
+        // Accept "WxH" or "W H". Both parse with %dx%d then %d %d fallback.
+        if (sscanf(b, "%dx%d", &w, &h) == 2 || sscanf(b, "%d %d", &w, &h) == 2) {
+            if (w >= 0 && h >= 0 && w <= 8192 && h <= 8192) { *ow = w; *oh = h; return; }
+        }
+    }
+    // Legacy two-file fallback (older daemon or during rollout).
     int fdw = open(CTRL_DIR "/ctrl_blob_res_w", O_RDONLY);
     if (fdw >= 0) { char b[16]={}; read(fdw,b,sizeof(b)-1); close(fdw); *ow = atoi(b); }
     int fdh = open(CTRL_DIR "/ctrl_blob_res_h", O_RDONLY);

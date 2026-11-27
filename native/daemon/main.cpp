@@ -118,6 +118,30 @@ static int read_cam_target() {
 // camera. logcat only reads the logd ring buffer — it never touches the
 // camera service — so it is safe to run continuously while a camera streams.
 
+// Which uids may command the daemon. SO_PEERCRED gives us the connecting
+// peer's credentials in-kernel; we filter instead of relying on filesystem
+// perms (the socket stays 0666 because a stricter chmod would block the
+// non-root halinject app from ever reaching accept()). Resolved once at
+// daemon startup from /data/system/packages.list.
+static uid_t g_app_uid = (uid_t)-1;
+
+static uid_t lookup_app_uid(const char *pkg) {
+    // Format of each packages.list line (Android): "<pkg> <uid> <debug> ..."
+    FILE *f = fopen("/data/system/packages.list", "r");
+    if (!f) return (uid_t)-1;
+    char line[512];
+    uid_t uid = (uid_t)-1;
+    while (fgets(line, sizeof(line), f)) {
+        char name[128]; int u = 0;
+        if (sscanf(line, "%127s %d", name, &u) == 2 && strcmp(name, pkg) == 0) {
+            uid = (uid_t)u;
+            break;
+        }
+    }
+    fclose(f);
+    return uid;
+}
+
 static void set_cur_cam(int facing) {   // -1 none, 0 back, 1 front
     static int written = -2;
     if (facing == written) return;
@@ -242,7 +266,17 @@ static void handle_client(int cfd) {
     std::string cmd(line);
     std::string resp = "OK\n";
 
-    if (cmd.size() > 10 && cmd.substr(0, 9) == "SET_IMAGE") {
+    // Prefix match that REQUIRES a space after the command name, otherwise
+    // "SET_BLOB_RESX 0 0" would silently pass as SET_BLOB_RES, "SNAP_YUVZ"
+    // as SNAP_YUV, etc. — confirmed-finding #8. Each `cmd.size() > N` check
+    // guaranteed at least one byte after the name, but that byte was never
+    // checked. Use this helper for every verb that takes arguments.
+    auto cmd_is = [&](const char *name) -> bool {
+        size_t n = strlen(name);
+        return cmd.size() > n && cmd.compare(0, n, name) == 0 && cmd[n] == ' ';
+    };
+
+    if (cmd_is("SET_IMAGE")) {
         std::string path = cmd.substr(10);
         {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -263,7 +297,7 @@ static void handle_client(int cfd) {
         bool conv = jpeg_to_yuv(FRAME_JPEG, FRAME_NV21, FRAME_NV12, FRAME_DIM, 1920);
         if (!conv) fprintf(stderr, "[daemon] jpeg->yuv conversion failed\n");
 
-    } else if (cmd.size() > 15 && cmd.substr(0, 14) == "SET_SLOT_IMAGE") {
+    } else if (cmd_is("SET_SLOT_IMAGE")) {
         // SET_SLOT_IMAGE <idfront|idback> <yuv_jpg> [<capture_jpg>]
         //   <yuv_jpg>     -> frame_<slot>.nv21/.nv12/.dim  (YUV preview/analysis
         //                    streams — the consumer applies the sensor rotation)
@@ -347,7 +381,7 @@ static void handle_client(int cfd) {
     } else if (cmd == "BACK_NODE") {
         resp = g_back_node + "\n";
 
-    } else if (cmd.size() > 14 && cmd.substr(0, 13) == "SET_YUV_WIDTH") {
+    } else if (cmd_is("SET_YUV_WIDTH")) {
         // SET_YUV_WIDTH <N>  — enable YUV injection for streams ≥ N pixels wide.
         // Use 0 to disable YUV injection (front-cam liveness stays untouched).
         std::string wstr = cmd.substr(14);
@@ -361,7 +395,7 @@ static void handle_client(int cfd) {
             resp = "ERROR invalid width\n";
         }
 
-    } else if (cmd.size() > 8 && cmd.substr(0, 7) == "SET_CAM") {
+    } else if (cmd_is("SET_CAM")) {
         // SET_CAM back|front|both — which camera facing to inject. "back" lets the
         // front camera pass through; a volume-up double-press also toggles this.
         std::string v = cmd.substr(8);
@@ -371,7 +405,7 @@ static void handle_client(int cfd) {
             resp = "ERROR invalid cam\n";
         }
 
-    } else if (cmd.size() > 9 && cmd.substr(0, 8) == "SET_SLOT") {
+    } else if (cmd_is("SET_SLOT")) {
         // SET_SLOT idfront|idback — which prepared media slot to inject.
         // A volume-down double-press also toggles this.
         std::string v = cmd.substr(9);
@@ -381,7 +415,7 @@ static void handle_client(int cfd) {
             resp = "ERROR invalid slot\n";
         }
 
-    } else if (cmd.size() > 8 && cmd.substr(0, 7) == "SET_FMT") {
+    } else if (cmd_is("SET_FMT")) {
         // SET_FMT nv21|nv12 — YUV chroma order injected into YUV streams.
         std::string v = cmd.substr(8);
         if (v == "nv21" || v == "nv12") {
@@ -390,7 +424,7 @@ static void handle_client(int cfd) {
             resp = "ERROR invalid fmt\n";
         }
 
-    } else if (cmd.size() > 9 && cmd.substr(0, 8) == "SNAP_YUV") {
+    } else if (cmd_is("SNAP_YUV")) {
         // Option-B real-scene backdrop: `SNAP_YUV <dst_path>`.
         // Usage: `SNAP_YUV /data/user/0/com.secpen.halinject/cache/real_yuv.nv21`
         // We can't just let the hook write directly where the app wants
@@ -449,7 +483,7 @@ static void handle_client(int cfd) {
             }
         }
 
-    } else if (cmd.size() > 14 && cmd.substr(0, 13) == "SET_COMPOSITE") {
+    } else if (cmd_is("SET_COMPOSITE")) {
         // SET_COMPOSITE 0|1 — opt in to the Step-1 region compositor. OFF
         // by default so sessions that never call it get the legacy full-
         // overwrite (byte-identical to the pre-compositor build), which is
@@ -462,17 +496,31 @@ static void handle_client(int cfd) {
             resp = "ERROR invalid composite flag\n";
         }
 
-    } else if (cmd.size() > 13 && cmd.substr(0, 12) == "SET_BLOB_RES") {
+    } else if (cmd_is("SET_BLOB_RES")) {
         // SET_BLOB_RES <w> <h>  — force the BLOB rescale target in the hook.
         // (0, 0) → AUTO: hook matches whatever dims the KYC app negotiated at
-        // runtime (s->width × s->height). Any non-zero pair forces that size
-        // via ctrl_blob_res_w / _h; useful when a SDK rejects "right dims,
-        // wrong aspect". Writes both files atomically.
+        // runtime (s->width × s->height). Non-zero forces that size; useful
+        // when an SDK rejects "right dims, wrong aspect".
+        //
+        // Atomic: write "WxH" to ctrl_blob_res.tmp then rename into place, so
+        // the hook's read_blob_res_override never sees a half-updated pair.
+        // Also still write the legacy ctrl_blob_res_w/_h for any older hook
+        // that's still mapped in cameraserver (ignored by the new one, which
+        // prefers the combined file).
         std::string v = cmd.substr(13);
         while (!v.empty() && v[0] == ' ') v.erase(0, 1);
         int w = 0, h = 0;
         if (sscanf(v.c_str(), "%d %d", &w, &h) == 2 && w >= 0 && h >= 0 &&
             w <= 8192 && h <= 8192) {
+            char combined[32];
+            snprintf(combined, sizeof(combined), "%dx%d", w, h);
+            const char *tmp = "/data/local/tmp/hal_inject/ctrl_blob_res.tmp";
+            int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (cfd >= 0) {
+                write(cfd, combined, strlen(combined));
+                close(cfd);
+                rename(tmp, "/data/local/tmp/hal_inject/ctrl_blob_res");
+            }
             char bw[16], bh[16];
             snprintf(bw, sizeof(bw), "%d", w); snprintf(bh, sizeof(bh), "%d", h);
             write_file("/data/local/tmp/hal_inject/ctrl_blob_res_w", bw);
@@ -521,7 +569,7 @@ static void handle_client(int cfd) {
         snprintf(buf, sizeof(buf), "OK wiped %d files\n", n_del);
         resp = buf;
 
-    } else if (cmd.size() > 15 && cmd.substr(0, 14) == "SET_META_SPOOF") {
+    } else if (cmd_is("SET_META_SPOOF")) {
         // SET_META_SPOOF 0|1 — toggle the hook's rewrite of
         // SENSOR_EXPOSURE_TIME + SENSOR_SENSITIVITY in each CaptureResult.
         // OFF by default to preserve real AE/ISO telemetry for KYCs that
@@ -535,7 +583,7 @@ static void handle_client(int cfd) {
             resp = "ERROR SET_META_SPOOF 0|1\n";
         }
 
-    } else if (cmd.size() > 10 && cmd.substr(0, 9) == "SET_NOISE") {
+    } else if (cmd_is("SET_NOISE")) {
         // SET_NOISE <0..200> — YUV sensor-noise MATCH strength percent.
         // Separate from BLOB-bake captureNoisePct (addSensorNoise) which
         // only affects the still JPEG. This one drives the hook's live
@@ -553,7 +601,7 @@ static void handle_client(int cfd) {
             resp = "ERROR SET_NOISE <0..200>\n";
         }
 
-    } else if (cmd.size() > 16 && cmd.substr(0, 15) == "SET_CONTENT_PAD") {
+    } else if (cmd_is("SET_CONTENT_PAD")) {
         // SET_CONTENT_PAD <0..200> — strength of apply_content_pad in the
         // hook. 0 = off (default), ~50 = "match real paper", 100 = aggressive,
         // >100 = exaggerate (useful for PCE visualization). Writes a decimal
@@ -572,7 +620,7 @@ static void handle_client(int cfd) {
             resp = "ERROR SET_CONTENT_PAD <0..200>\n";
         }
 
-    } else if (cmd.size() > 11 && cmd.substr(0, 10) == "SET_REGION") {
+    } else if (cmd_is("SET_REGION")) {
         // SET_REGION <cx> <cy> <w> <h>   — manual-aspect region (4 floats, 0..1 normalized to sensor)
         // SET_REGION <cx> <cy> <size>    — auto-aspect region (3 floats: size is rect-H fraction, hook derives W from source aspect)
         // Written through to /data/local/tmp/hal_inject/ctrl_region so the hook
@@ -711,7 +759,12 @@ int main(int /*argc*/, char ** /*argv*/) {
     chmod(SOCK_PATH, 0666);
     listen(srv, 8);
 
-    fprintf(stderr, "[daemon] listening on %s\n", SOCK_PATH);
+    // Resolve the halinject app's uid once so the SO_PEERCRED check can
+    // let it through. If packages.list isn't readable (fresh install race
+    // during boot), we retry lazily per-accept.
+    g_app_uid = lookup_app_uid("com.secpen.halinject");
+    fprintf(stderr, "[daemon] listening on %s (app uid=%d)\n",
+            SOCK_PATH, (int)g_app_uid);
     fprintf(stderr, "[daemon] injection path:\n"
                     "  in-process hook : ptrace cam_injector → libcam_hook.so\n"
                     "  frida           : DISABLED (crashes KYC SDKs)\n");
@@ -719,6 +772,24 @@ int main(int /*argc*/, char ** /*argv*/) {
     while (true) {
         int cfd = accept(srv, nullptr, nullptr);
         if (cfd < 0) continue;
+        // SO_PEERCRED authorization: allow root (0), shell (2000) and the
+        // halinject app only — blocks any other installed app from poking
+        // ctrl files through this socket. Socket mode stays 0666 (otherwise
+        // the non-root app can't connect at all), so in-process filtering
+        // is the correct boundary.
+        struct ucred cr = {};
+        socklen_t crlen = sizeof(cr);
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &crlen) != 0) {
+            fprintf(stderr, "[daemon] reject: SO_PEERCRED failed\n");
+            close(cfd); continue;
+        }
+        if (g_app_uid == (uid_t)-1) g_app_uid = lookup_app_uid("com.secpen.halinject");
+        bool allowed = (cr.uid == 0) || (cr.uid == 2000)
+                     || (g_app_uid != (uid_t)-1 && cr.uid == g_app_uid);
+        if (!allowed) {
+            fprintf(stderr, "[daemon] reject: uid=%u pid=%d\n", cr.uid, cr.pid);
+            close(cfd); continue;
+        }
         std::thread([cfd]() { handle_client(cfd); }).detach();
     }
     return 0;
