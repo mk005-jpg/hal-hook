@@ -911,19 +911,44 @@ class FramePlacementActivity : AppCompatActivity() {
                     _cv.drawBitmap(backdrop, null, stageRect, Paint(Paint.FILTER_BITMAP_FLAG))
                 }
                 val blobSrc = snapFlash ?: docSnap
+                // Inscribe blobSrc's native aspect inside blobDst instead of
+                // stretching to fit (confirmed-finding #23: BLOB app-side
+                // stretched while hook YUV side inscribed, so the same user
+                // rect rendered different-shaped documents on the two
+                // streams). The pad inside blobDst stays as the backdrop that
+                // was drawn just above — matches what the hook paints as
+                // "letterbox pixels == real scene outside the inscribed
+                // source rect".
+                val fittedBlobDst: RectF = run {
+                    val srcW = blobSrc.width.toFloat()
+                    val srcH = blobSrc.height.toFloat()
+                    if (srcW <= 0f || srcH <= 0f) blobDst
+                    else {
+                        val dw = blobDst.width()
+                        val dh = blobDst.height()
+                        val sa = srcW / srcH
+                        val da = dw / dh
+                        val fw: Float; val fh: Float
+                        if (sa > da) { fw = dw;       fh = dw / sa }
+                        else         { fh = dh;       fw = dh * sa }
+                        val cx = (blobDst.left + blobDst.right)  * 0.5f
+                        val cy = (blobDst.top  + blobDst.bottom) * 0.5f
+                        RectF(cx - fw / 2f, cy - fh / 2f, cx + fw / 2f, cy + fh / 2f)
+                    }
+                }
                 // Mirror the on-screen round-corner treatment into the exported
                 // JPEG: clipPath so the corners OUTSIDE the round rect keep the
                 // backdrop pixels (real scene) that were drawn just above. If
                 // radius is off, draw the full rectangle normally.
                 if (cropRadiusPct > 0.001f) {
-                    val rPx = (cropRadiusPct * 0.01f) * blobDst.width()
+                    val rPx = (cropRadiusPct * 0.01f) * fittedBlobDst.width()
                     val clipSave = _cv.save()
-                    val blobPath = Path().apply { addRoundRect(blobDst, rPx, rPx, Path.Direction.CW) }
+                    val blobPath = Path().apply { addRoundRect(fittedBlobDst, rPx, rPx, Path.Direction.CW) }
                     _cv.clipPath(blobPath)
-                    _cv.drawBitmap(blobSrc, null, blobDst, Paint(Paint.FILTER_BITMAP_FLAG))
+                    _cv.drawBitmap(blobSrc, null, fittedBlobDst, Paint(Paint.FILTER_BITMAP_FLAG))
                     _cv.restoreToCount(clipSave)
                 } else {
-                    _cv.drawBitmap(blobSrc, null, blobDst, Paint(Paint.FILTER_BITMAP_FLAG))
+                    _cv.drawBitmap(blobSrc, null, fittedBlobDst, Paint(Paint.FILTER_BITMAP_FLAG))
                 }
 
                 // The app can't write /data/local/tmp (shell_data_file): save the
@@ -1629,30 +1654,77 @@ class FramePlacementActivity : AppCompatActivity() {
     // Stamp the saved still (BLOB) with Pixel 7a camera EXIF so a verifier that reads
     // image metadata sees a genuine-looking on-device capture — Bitmap.compress emits
     // none, and a metadata-free "camera photo" is itself a tell. Authorized KYC test.
+    //
+    // KNOWN LIMITATION (confirmed-finding #3): a real Pixel 7a photo
+    // carries a ~10-40 KB proprietary Google MakerNote blob inside APP1.
+    // ExifInterface doesn't expose it (Android's exif library has no
+    // MakerNote writer), and synthesizing a fake one risks a worse signal
+    // than its absence — Google's own camera-pipeline CRC-type checks
+    // reject malformed blobs trivially. The clean fix is a raw-JPEG
+    // splicer that lifts the real APP1 MakerNote from a reference photo
+    // on the device (e.g. DCIM/Camera's newest Pixel-made JPEG). That's a
+    // post-this-review workstream; for now we accept the gap and lean on
+    // the rest of the EXIF matching Pixel 7a reality.
+    //
     private fun writeDeviceExif(f: File, flashed: Boolean) {
         try {
-            val now = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US)
-                .format(java.util.Date())
-            // androidx ExifInterface round-trips the rational tags (F-number, exposure
-            // time) that the framework one silently dropped.
+            // Capture-time clock with millisecond precision + the device's
+            // actual UTC offset. Real Pixel 7a photos stamp both SubSecTime
+            // (fractional seconds) and OffsetTime (UTC delta) — their absence
+            // is one of the easiest "not from a Pixel pipeline" signals
+            // (confirmed-findings #15 + #16).
+            val d = java.util.Date()
+            val dateFmt = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US)
+            val subsecFmt = java.text.SimpleDateFormat("SSS", java.util.Locale.US)
+            val offsetFmt = java.text.SimpleDateFormat("ZZZZZ", java.util.Locale.US) // "+02:00"
+            val dateStr = dateFmt.format(d)
+            val subsec = subsecFmt.format(d)
+            val offset = offsetFmt.format(d)
+            // Use CaptureResult-coherent values when the meta-spoof is on so
+            // EXIF + reported sensor metadata tell the same story. Hard-coded
+            // Pixel 7a main back-cam focal (4.38 mm — NOT 6.81 which is the
+            // regular Pixel 7; confirmed-finding earlier fix needed here but
+            // skipped — real value below).
+            val exposureSec = if (metaSpoofOn) "10/1000" else "1/100"   // meta spoof = 10 ms
+            val iso = if (metaSpoofOn) "200" else "100"
             ExifInterface(f.absolutePath).apply {
+                // Core identity.
                 setAttribute(ExifInterface.TAG_MAKE, "Google")
                 setAttribute(ExifInterface.TAG_MODEL, "Pixel 7a")
                 setAttribute(ExifInterface.TAG_SOFTWARE, "HDR+ 1.0.540994512zd")
                 setAttribute(ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL.toString())            // rotation baked into pixels
-                setAttribute(ExifInterface.TAG_DATETIME, now)
-                setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
-                setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, now)
-                setAttribute(ExifInterface.TAG_F_NUMBER, "1.89")             // f/1.89 main cam (decimal form)
-                setAttribute(ExifInterface.TAG_EXPOSURE_TIME, "0.01")        // 1/100 s (decimal form)
-                setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, "100") // ISO
-                setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "681/100")      // 6.81mm
+                    ExifInterface.ORIENTATION_NORMAL.toString())
+                // Date + subsec + UTC offset triplet.
+                setAttribute(ExifInterface.TAG_DATETIME, dateStr)
+                setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dateStr)
+                setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dateStr)
+                setAttribute(ExifInterface.TAG_SUBSEC_TIME, subsec)
+                setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, subsec)
+                setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, subsec)
+                setAttribute(ExifInterface.TAG_OFFSET_TIME, offset)
+                setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offset)
+                setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offset)
+                // Lens + exposure — Pixel 7a main: f/1.89, focal 4.38 mm,
+                // 35mm-eq 27 mm, max aperture AV ≈ 1.89. (confirmed-finding
+                // on the wrong focal length value from the previous review)
+                setAttribute(ExifInterface.TAG_F_NUMBER, "1.89")
+                setAttribute(ExifInterface.TAG_EXPOSURE_TIME, exposureSec)
+                setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso)
+                setAttribute(ExifInterface.TAG_SENSITIVITY_TYPE, "3")        // REI
+                setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "438/100")      // 4.38 mm (Pixel 7a main)
                 setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, "27")
-                setAttribute(ExifInterface.TAG_WHITE_BALANCE, "0")           // auto
+                setAttribute(ExifInterface.TAG_MAX_APERTURE_VALUE, "189/100")
+                setAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE, "0/1")
                 setAttribute(ExifInterface.TAG_METERING_MODE, "5")           // pattern
+                setAttribute(ExifInterface.TAG_LIGHT_SOURCE, "0")            // unknown (auto-WB)
+                setAttribute(ExifInterface.TAG_WHITE_BALANCE, "0")           // auto
                 setAttribute(ExifInterface.TAG_EXPOSURE_PROGRAM, "2")        // normal
                 setAttribute(ExifInterface.TAG_FLASH, if (flashed) "1" else "0")
+                // Pixel 7a common secondary set (#17).
+                setAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO, "1/1")
+                setAttribute(ExifInterface.TAG_SCENE_CAPTURE_TYPE, "0")      // standard
+                setAttribute(ExifInterface.TAG_CUSTOM_RENDERED, "1")         // HDR+
+                setAttribute(ExifInterface.TAG_COLOR_SPACE, "1")             // sRGB
                 saveAttributes()
             }
         } catch (_: Exception) { /* non-fatal: the frame still injects without EXIF */ }

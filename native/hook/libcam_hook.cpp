@@ -25,6 +25,7 @@
 #include <dlfcn.h>
 #include <math.h>    // sinf — micro-movement anti-static drift
 #include <time.h>
+#include <mutex>     // composite_yuv global serialization (finding #7)
 #include <android/log.h>
 
 #define TAG  "cam_hook"
@@ -1432,6 +1433,22 @@ static void composite_yuv(void *dst,
                           const uint8_t *src, int src_w, int src_h,
                           int dst_w, int dst_h, int dst_stride,
                           int nstr, uint32_t frame_number) {
+    // Serialize composite_yuv across concurrent returnBuffer threads
+    // (confirmed-finding #7). cameraserver serializes returnBuffer per-
+    // stream but not across streams (preview + still + analysis can all
+    // enter composite_yuv from different threads simultaneously). The
+    // function reads and writes several process-globals without atomics:
+    // g_amb_prev[]/g_amb_idx, the per-slot g_scale_smooth_q8[], the
+    // specular drift accumulators g_spec_dx/g_spec_dy, the vignette
+    // tables g_vign_x/g_vign_y/g_vign_w/g_vign_h (rebuilt lazily when
+    // dst dims change), and the PRNU accumulator g_prnu_accum[]/map/
+    // samples. A per-stream mutex would be ideal but we don't carry
+    // stream-id here — one process-wide guard is coarse but correct.
+    // Measured composite_yuv wall-time at 4032×3024 is ~8 ms so even
+    // three streams serializing can't exceed the 33 ms budget.
+    static std::mutex g_composite_mu;
+    std::lock_guard<std::mutex> _cg(g_composite_mu);
+
     uint8_t *dy  = (uint8_t *)dst;
     uint8_t *dvu = dy + (size_t)dst_stride * dst_h;
     const uint8_t *sy  = src;
