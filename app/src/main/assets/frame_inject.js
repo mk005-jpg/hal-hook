@@ -7,6 +7,12 @@
 // Idempotent: a KYC SPA may navigate between document / selfie steps
 // inside the same WebView without a full reload, so re-running this
 // script must not double-wrap getUserMedia or leak observers.
+//
+// __HAL_NONCE__ is substituted at evaluateJavascript time with a fresh
+// per-page nonce the bridge rotates on onPageStarted. Cross-origin
+// iframes / ad SDKs / XSS loaded later never see this value, so their
+// direct calls into HalFrameBridge.* return empty / false
+// (confirmed-finding #14).
 (function () {
   if (window.__halInjectWebViewInstalled) return;
   window.__halInjectWebViewInstalled = true;
@@ -16,12 +22,13 @@
     console.warn('[hal-inject] HalFrameBridge missing — no injection');
     return;
   }
+  var N = '__HAL_NONCE__';
 
   // Canvas dimensions come from the bridge so the native side can match
   // what the HAL path negotiates with the KYC app (defaults to 1280x720
   // if the bridge returns 0).
-  var W = bridge.getFrameWidth()  || 1280;
-  var H = bridge.getFrameHeight() || 720;
+  var W = bridge.getFrameWidth(N)  || 1280;
+  var H = bridge.getFrameHeight(N) || 720;
 
   var canvas = document.createElement('canvas');
   canvas.width = W;
@@ -38,10 +45,14 @@
   var cachedKey = '';
   var cachedImg = null;
 
+  // Backoff state for repeated decode failures — stops the 30 fps paint
+  // loop from retrying the same corrupt frame every tick (finding #27).
+  var decodeFail = 0;
+
   function drawFrame() {
     try {
-      if (!bridge.hasFrame()) return;
-      var b64 = bridge.getLatestFrameBase64();
+      if (!bridge.hasFrame(N)) return;
+      var b64 = bridge.getLatestFrameBase64(N);
       if (!b64) return;
       // Cheap change detection: length + first/last 16 bytes. Collision
       // is astronomically unlikely and avoids hashing the full blob.
@@ -51,11 +62,19 @@
         ctx.drawImage(cachedImg, 0, 0, W, H);
         return;
       }
+      // After 3 consecutive onerror fires on the SAME key, stop retrying
+      // this frame — it is undecodable. Next frame refresh resets.
+      if (decodeFail >= 3 && key === cachedKey) return;
       var img = new Image();
       img.onload = function () {
         cachedKey = key;
         cachedImg = img;
+        decodeFail = 0;
         ctx.drawImage(img, 0, 0, W, H);
+      };
+      img.onerror = function (e) {
+        decodeFail++;
+        if (decodeFail <= 3) console.warn('[hal-inject] decode fail', decodeFail, e);
       };
       img.src = 'data:image/jpeg;base64,' + b64;
     } catch (e) {

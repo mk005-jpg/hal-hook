@@ -1012,13 +1012,15 @@ class FramePlacementActivity : AppCompatActivity() {
                 //   sensor_h  = display_w
                 // This mapping holds when rotDeg == 0; other rotations change it, so
                 // we defer non-zero rotation to a legacy static region for now.
-                // Always push the user's Place-Frame placement to ctrl_region so
-                // every re-Export moves/resizes the injected rect to match what
-                // the user drew — harmless in full-overwrite mode (hook ignores
-                // it there), critical in composite mode. The display→sensor
-                // mapping is the 90° CW consumer rotation Pixel 7a applies,
-                // independent of the YUV source's own rotDeg.
-                run {
+                // In Region mode, push the user's Place-Frame placement to
+                // ctrl_region so every re-Export moves/resizes the injected
+                // rect to match what the user drew. In Full mode we must
+                // leave the (0.5, 0.5, 1, 1) whole-sensor region in place —
+                // the old code overwrote it here with the drag rect, so a
+                // "Full" export silently painted the user's rect instead.
+                // (confirmed-finding #11). Clamp ranges tightened to match
+                // the hook's read_region_norm bounds (inclusive at 1.0).
+                if (compositeMode) {
                     val cw = frameCanvas.width.toFloat()
                     val ch = frameCanvas.height.toFloat()
                     val vr = frameCanvas.getDocRect()
@@ -1028,8 +1030,8 @@ class FramePlacementActivity : AppCompatActivity() {
                     val dh  = vr.height() / ch
                     val sensorCx = (1f - dcy).coerceIn(0.02f, 0.98f)
                     val sensorCy = dcx.coerceIn(0.02f, 0.98f)
-                    val sensorW  = dh.coerceIn(0.1f, 0.98f)
-                    val sensorH  = dw.coerceIn(0.1f, 0.98f)
+                    val sensorW  = dh.coerceIn(0.1f, 1.0f)
+                    val sensorH  = dw.coerceIn(0.1f, 1.0f)
                     bridge.setRegion(sensorCx, sensorCy, sensorW, sensorH)
                 }
                 val capNote = if (snapFlash != null) "flashed capture" else "capture ${captureRot}°"
@@ -1439,10 +1441,12 @@ class FramePlacementActivity : AppCompatActivity() {
         val dcy = ((vr.top  + vr.bottom) * 0.5f) / ch
         val dw  = vr.width()  / cw
         val dh  = vr.height() / ch
+        // Upper bound now 1.0 to match the hook's inclusive range (fix #10
+        // — the drag used to silently reject rects within 2% of the edge).
         bridge.setRegion((1f - dcy).coerceIn(0.02f, 0.98f),
                          dcx.coerceIn(0.02f, 0.98f),
-                         dh.coerceIn(0.1f, 0.98f),
-                         dw.coerceIn(0.1f, 0.98f))
+                         dh.coerceIn(0.1f, 1.0f),
+                         dw.coerceIn(0.1f, 1.0f))
     }
 
     // Crop a full photo down to just the card: first tap shows the whole photo with a crop

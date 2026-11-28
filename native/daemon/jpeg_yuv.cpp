@@ -7,18 +7,29 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 
 static inline unsigned char clamp8(int v) {
     return v < 0 ? 0 : (v > 255 ? 255 : (unsigned char)v);
 }
 
+// Atomic file write (confirmed-finding #8): write to <path>.tmp, fsync,
+// close, rename. The hook re-reads frame_<slot>.{nv21,nv12,dim} every
+// frame — without atomicity it would see NEW nv21 bytes paired with a
+// STALE dim (or vice versa) between the sequential writes below.
 static bool write_all(const char *path, const void *buf, size_t len) {
     if (!path) return true;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    std::string tmp = std::string(path) + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
     bool ok = write(fd, buf, len) == (ssize_t)len;
+    // Belt-and-braces: fsync before rename so a device-reset mid-write
+    // doesn't leave an empty tmp hanging around.
+    if (ok) fsync(fd);
     close(fd);
-    return ok;
+    if (!ok) { unlink(tmp.c_str()); return false; }
+    if (rename(tmp.c_str(), path) != 0) { unlink(tmp.c_str()); return false; }
+    return true;
 }
 
 bool jpeg_to_yuv(const char *jpg, const char *nv21_out, const char *nv12_out,
@@ -81,12 +92,18 @@ bool jpeg_to_yuv(const char *jpg, const char *nv21_out, const char *nv12_out,
     }
     free(px);
 
+    // Write planes FIRST, then dim LAST so a hook race between the
+    // sequential writes always sees (new nv21 + new nv12 + OLD dim) or
+    // (all old) — never a new nv21 paired with a stale dim that would
+    // make the hook de-stride wrongly. Each write is itself tmp+rename
+    // atomic, and we abort on the first failure so the daemon doesn't
+    // report OK when any output file is torn (confirmed-finding #21).
     bool ok = write_all(nv21_out, nv21, total);
-    write_all(nv12_out, nv12, total);
-    if (dim_out) {
+    if (ok) ok = write_all(nv12_out, nv12, total);
+    if (ok && dim_out) {
         char d[32];
         int n = snprintf(d, sizeof(d), "%dx%d", w, h);
-        write_all(dim_out, d, (size_t)n);
+        ok = write_all(dim_out, d, (size_t)n);
     }
     free(nv21);
     free(nv12);

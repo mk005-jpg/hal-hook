@@ -129,16 +129,32 @@ static int rescale_with_decoder(AImageDecoder *dec,
     int sh = AImageDecoderHeaderInfo_getHeight(hdr);
     if (sw <= 0 || sh <= 0) return -EINVAL;
 
-    // If AImageDecoder supports native-scale decode (AImageDecoder_setTargetSize
-    // lands at API 30), prefer it — the decoder will do a cheap integer-ratio
-    // IDCT-scale when sw/dst_w is a power of two and a built-in bilinear
-    // otherwise, often faster than our software bilinear and with better
-    // antialiasing. If the target size isn't accepted, fall through to a
-    // same-size decode + software resample.
-    bool native_scale = (AImageDecoder_setTargetSize(dec, dst_w, dst_h) == 0);
+    // Aspect-preserving fit (confirmed-finding #6): the old code called
+    // setTargetSize(dst_w, dst_h) directly and stretched any non-matching
+    // source aspect — a 4032x3024 slot into a 1920x1080 stream turned
+    // the document into a visibly squashed oval. Now we fit INSIDE the
+    // destination and letterbox the margins with a sampled ambient
+    // colour so the pad doesn't look obviously flat.
+    //
+    // fit_w × fit_h is the largest sw:sh-preserving box that fits in
+    // dst_w × dst_h. ARM integer math is exact here: compare the two
+    // cross-products to decide whether to clamp width or height first.
+    int fit_w, fit_h;
+    if ((int64_t)sw * dst_h <= (int64_t)sh * dst_w) {
+        // Source is relatively taller than dst — height-limited.
+        fit_h = dst_h;
+        fit_w = (int)((int64_t)sw * dst_h / sh);
+    } else {
+        fit_w = dst_w;
+        fit_h = (int)((int64_t)sh * dst_w / sw);
+    }
+    if (fit_w < 1) fit_w = 1;
+    if (fit_h < 1) fit_h = 1;
 
-    int out_w = native_scale ? dst_w : sw;
-    int out_h = native_scale ? dst_h : sh;
+    bool native_scale = (AImageDecoder_setTargetSize(dec, fit_w, fit_h) == 0);
+
+    int out_w = native_scale ? fit_w : sw;
+    int out_h = native_scale ? fit_h : sh;
     size_t out_stride = (size_t)out_w * 4;
     size_t out_bytes  = out_stride * (size_t)out_h;
 
@@ -151,15 +167,58 @@ static int rescale_with_decoder(AImageDecoder *dec,
         return -EIO;
     }
 
-    // Software bilinear only when native scale wasn't accepted.
-    uint8_t *final_rgba = rgba;
-    bool owns_final = true;
-    if (!native_scale && (sw != dst_w || sh != dst_h)) {
-        uint8_t *scaled = (uint8_t *)malloc((size_t)dst_w * dst_h * 4);
+    // Resample to fit_w × fit_h in software when native scale wasn't
+    // accepted (older platform decoder, odd resolutions).
+    uint8_t *fitted = rgba;
+    bool owns_fitted = true;
+    if (!native_scale && (sw != fit_w || sh != fit_h)) {
+        uint8_t *scaled = (uint8_t *)malloc((size_t)fit_w * fit_h * 4);
         if (!scaled) { free(rgba); return -ENOMEM; }
-        bilinear_rgba(rgba, sw, sh, scaled, dst_w, dst_h);
+        bilinear_rgba(rgba, sw, sh, scaled, fit_w, fit_h);
         free(rgba);
-        final_rgba = scaled;
+        fitted = scaled;
+    }
+
+    // Build the full dst_w × dst_h canvas. If fit already fills dst
+    // (common: slot and stream share aspect), skip the padded copy.
+    uint8_t *final_rgba = fitted;
+    bool owns_final = owns_fitted;
+    if (fit_w != dst_w || fit_h != dst_h) {
+        uint8_t *canvas = (uint8_t *)malloc((size_t)dst_w * dst_h * 4);
+        if (!canvas) { free(fitted); return -ENOMEM; }
+        // Letterbox colour: sample the mean of the top-row + bottom-row
+        // of the fitted source. For a document on paper that's close to
+        // the paper tone; for a scene it's close to the floor/wall. This
+        // matters: a flat-black letterbox is a trivial detection surface
+        // for a KYC that compares the margins' gradient to the central
+        // photo.
+        int r_sum = 0, g_sum = 0, b_sum = 0, n = 0;
+        for (int x = 0; x < fit_w; x++) {
+            uint8_t *tp = fitted + (size_t)x * 4;
+            uint8_t *bp = fitted + (size_t)(fit_h - 1) * fit_w * 4 + (size_t)x * 4;
+            r_sum += tp[0] + bp[0];
+            g_sum += tp[1] + bp[1];
+            b_sum += tp[2] + bp[2];
+            n += 2;
+        }
+        uint8_t pr = n ? (uint8_t)(r_sum / n) : 0x20;
+        uint8_t pg = n ? (uint8_t)(g_sum / n) : 0x20;
+        uint8_t pb = n ? (uint8_t)(b_sum / n) : 0x20;
+        // Fill canvas with pad colour.
+        for (size_t i = 0; i < (size_t)dst_w * dst_h; i++) {
+            uint8_t *p = canvas + i * 4;
+            p[0] = pr; p[1] = pg; p[2] = pb; p[3] = 0xff;
+        }
+        int off_x = (dst_w - fit_w) / 2;
+        int off_y = (dst_h - fit_h) / 2;
+        for (int y = 0; y < fit_h; y++) {
+            memcpy(canvas + (size_t)(y + off_y) * dst_w * 4 + (size_t)off_x * 4,
+                   fitted + (size_t)y * fit_w * 4,
+                   (size_t)fit_w * 4);
+        }
+        if (owns_fitted) free(fitted);
+        final_rgba = canvas;
+        owns_final = true;
     }
 
     // Encode RGBA → JPEG via NDK AndroidBitmap_compress (API 30+).

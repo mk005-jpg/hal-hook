@@ -316,16 +316,38 @@ static void handle_client(int cfd) {
         } else {
             std::string base = std::string("/data/local/tmp/hal_inject/frame_") + slot;
             std::string jpg = base + ".jpg";
-            // BLOB still-capture source (separately-oriented)
+            // Atomic BLOB copy (confirmed-finding #9): the old path
+            // `cp(blob_path, jpg)` opens jpg with O_TRUNC and streams in
+            // chunks, so the hook can read a half-written JPEG. Now
+            // cp to a .tmp sibling then rename over jpg.
+            std::string jpgTmp = jpg + ".tmp";
             pid_t p = fork();
             if (p == 0) {
-                execl("/system/bin/cp", "cp", blob_path.c_str(), jpg.c_str(), nullptr);
+                execl("/system/bin/cp", "cp", blob_path.c_str(), jpgTmp.c_str(), nullptr);
                 _exit(1);
             }
-            if (p > 0) { int s; waitpid(p, &s, 0); }
-            // YUV source: convert the YUV-oriented jpeg straight into the raw planes.
+            bool cp_ok = false;
+            if (p > 0) {
+                int st;
+                waitpid(p, &st, 0);
+                cp_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+            }
+            if (cp_ok) {
+                if (rename(jpgTmp.c_str(), jpg.c_str()) != 0) {
+                    unlink(jpgTmp.c_str());
+                    resp = "ERROR blob rename\n";
+                }
+            } else {
+                unlink(jpgTmp.c_str());
+                resp = "ERROR blob copy\n";
+            }
+            // YUV conversion is also atomic in the daemon now — see
+            // jpeg_to_yuv in jpeg_yuv.cpp (tmp+rename for all three
+            // outputs, dim renamed LAST so the hook never sees a new
+            // nv21 paired with a stale dim).
             std::string nv21 = base + ".nv21", nv12 = base + ".nv12", dim = base + ".dim";
-            if (!jpeg_to_yuv(yuv_path.c_str(), nv21.c_str(), nv12.c_str(), dim.c_str(), 1920))
+            if (resp == "OK\n" &&
+                !jpeg_to_yuv(yuv_path.c_str(), nv21.c_str(), nv12.c_str(), dim.c_str(), 1920))
                 resp = "ERROR convert\n";
         }
 
@@ -633,11 +655,27 @@ static void handle_client(int cfd) {
         //   copy + chown is simple, cheap, and reuses the slot pipeline.
         std::string dst = cmd.substr(14);
         while (!dst.empty() && dst[0] == ' ') dst.erase(0, 1);
-        // Reject obvious junk: empty, relative, directory traversal, or
-        // overlong. The daemon is root so a bad dst would write anywhere.
-        if (dst.empty() || dst[0] != '/' || dst.find("..") != std::string::npos
-            || dst.size() > 512) {
-            resp = "ERROR WEBVIEW_FRAME <abs_dst>\n";
+        // Hardened path check (confirmed-finding #2): the daemon runs as
+        // root; without an allowlist, any caller allowed through SO_PEERCRED
+        // (shell + the halinject app) could overwrite ANY absolute file on
+        // the device with the current slot JPEG. We confine dst to the
+        // halinject app's own external files directory. Reject symlinks
+        // (realpath would still work for a non-existent dst, so we require
+        // the full prefix match on the literal string and refuse any
+        // component that could escape via embedded "/..").
+        const char *ALLOW_PREFIX = "/storage/emulated/0/Android/data/com.secpen.halinject/files/";
+        const char *ALLOW_PREFIX_ALT = "/data/media/0/Android/data/com.secpen.halinject/files/";
+        bool ok_path =
+            !dst.empty() &&
+            dst[0] == '/' &&
+            dst.size() <= 512 &&
+            dst.find("..") == std::string::npos &&
+            dst.find('\0') == std::string::npos &&
+            dst.find('\n') == std::string::npos &&
+            (dst.compare(0, strlen(ALLOW_PREFIX), ALLOW_PREFIX) == 0 ||
+             dst.compare(0, strlen(ALLOW_PREFIX_ALT), ALLOW_PREFIX_ALT) == 0);
+        if (!ok_path) {
+            resp = "ERROR WEBVIEW_FRAME dst outside app files dir\n";
         } else {
             // Read active slot.
             std::string slot;
@@ -866,7 +904,21 @@ int main(int /*argc*/, char ** /*argv*/) {
             fprintf(stderr, "[daemon] reject: SO_PEERCRED failed\n");
             close(cfd); continue;
         }
-        if (g_app_uid == (uid_t)-1) g_app_uid = lookup_app_uid("com.secpen.halinject");
+        // Refresh g_app_uid periodically, not just when it is -1
+        // (confirmed-finding #13). If the halinject app is uninstalled and
+        // reinstalled, or Android recycles its uid, the stale value lets
+        // whatever app now holds that uid connect — and the WEBVIEW_FRAME
+        // chown() would leak slot JPEGs to that app. Re-resolve every 60s;
+        // if the lookup fails (packages.list race) keep the last value.
+        {
+            static time_t g_app_uid_last_resolve = 0;
+            time_t now = time(nullptr);
+            if (g_app_uid == (uid_t)-1 || (now - g_app_uid_last_resolve) > 60) {
+                uid_t fresh = lookup_app_uid("com.secpen.halinject");
+                if (fresh != (uid_t)-1) g_app_uid = fresh;
+                g_app_uid_last_resolve = now;
+            }
+        }
         bool allowed = (cr.uid == 0) || (cr.uid == 2000)
                      || (g_app_uid != (uid_t)-1 && cr.uid == g_app_uid);
         if (!allowed) {

@@ -243,7 +243,17 @@ class WebViewKycActivity : AppCompatActivity() {
 
     private fun injectShim(view: WebView?) {
         if (frameInjectJs.isBlank() || view == null) return
-        view.evaluateJavascript(frameInjectJs, null)
+        // Rotate the bridge nonce on every page start. The shim JS
+        // substitutes its own __HAL_NONCE__ placeholder with this value so
+        // cross-origin iframes / ad SDKs loaded later in the page can't
+        // read the slot JPEG by calling HalFrameBridge.* directly — they
+        // never see this value. (confirmed-finding #14)
+        val nonce = frameBridge.rotateNonce()
+        val js = frameInjectJs.replace("__HAL_NONCE__",
+            // Keep it string-safe even if rotateNonce ever returns a
+            // char that would confuse single-quoted JS literal parsing.
+            nonce.replace("'", "\\'").replace("\n", ""))
+        view.evaluateJavascript(js, null)
     }
 
     private fun loadUrl() {

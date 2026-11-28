@@ -1167,12 +1167,23 @@ static void read_region_norm(float *cx, float *cy, float *rw, float *rh,
     if (r <= 0) return;
     float a, bb, c, d;
     int n = sscanf(b, "%f %f %f %f", &a, &bb, &c, &d);
+    // Bounds — INCLUSIVE at the Full-mode edge. The Mode-toggle Full path
+    // writes "0.5 0.5 1.0 1.0" via bridge.setRegion, and the app's drag
+    // handles clamp to [0.1, 0.98]. The old strict `< 0.98` rejected BOTH
+    // the Full value AND any boundary-clamped drag, falling back silently
+    // to the (0.5, 0.5, 0.45, 0.45) default — i.e. the Mode: Full button
+    // did nothing. (confirmed-finding #1 + #10)
     if (n == 4 && a > 0.f && a < 1.f && bb > 0.f && bb < 1.f &&
-        c > 0.1f && c < 0.98f && d > 0.1f && d < 0.98f) {
+        c >= 0.05f && c <= 1.0f && d >= 0.05f && d <= 1.0f) {
         *cx = a; *cy = bb; *rw = c; *rh = d; *auto_aspect = false;
     } else if (n == 3 && a > 0.f && a < 1.f && bb > 0.f && bb < 1.f &&
-               c > 0.1f && c < 0.98f) {
+               c >= 0.05f && c <= 1.0f) {
         *cx = a; *cy = bb; *rw = c; *rh = c; *auto_aspect = true;
+    } else if (r > 0) {
+        // Parse failed or values out of bounds — surface this so the user
+        // can see something is wrong instead of silently getting a 45%
+        // centered rect. (confirmed-finding #34)
+        LOGD("read_region_norm: reject '%s' (n=%d) — using default", b, n);
     }
 }
 
@@ -1526,13 +1537,25 @@ static void composite_yuv(void *dst,
     // so the very first frame isn't blown relative to ambient.
     // Tiebreaker +1/-1 LSB forces convergence when the diff would otherwise
     // floor to 0 in the integer multiply.
-    static int g_scale_smooth_q8 = 256;
+    //
+    // Per-slot (idfront/idback) state (confirmed-finding #12): a single
+    // global EWMA used to carry across slot switches, so every "Switch
+    // slot" pop teleported the smoothed brightness mid-session — exactly
+    // the brightness POP the smoother was supposed to prevent. Seeded to
+    // 256 (1.0x) on first access to match the previous initial condition.
+    // The accesses are from Camera3Stream threads. The two slots have
+    // their own cells, so we only ever race on reads of the OTHER cell
+    // while modifying our own — benign (we don't read it). Within a slot,
+    // concurrent returnBuffer calls still race on scale_smooth[i], but
+    // the error floor is one EWMA step (<= 5% of diff) and self-corrects.
+    static int g_scale_smooth_q8[2] = { 256, 256 };
     {
-        int diff = scale_q8 - g_scale_smooth_q8;
+        int si = cam_slot() & 1;
+        int diff = scale_q8 - g_scale_smooth_q8[si];
         int step = (diff * 5) / 100;
         if (step == 0 && diff != 0) step = (diff > 0) ? 1 : -1;
-        g_scale_smooth_q8 += step;
-        scale_q8 = g_scale_smooth_q8;
+        g_scale_smooth_q8[si] += step;
+        scale_q8 = g_scale_smooth_q8[si];
     }
 
     // Mean source chroma to compute delta toward ambient (coarse WB).
@@ -2256,19 +2279,13 @@ static void hook_send_capture_result(void *thiz,
                 s->awb_gains[3] = B;
                 s->valid_mask  |= 8u;
             }
-            // ALSO stash the full 3×3 CCM (whether or not it was the fallback
-            // path above) — we use it in composite_yuv for the exact per-pixel
-            // WB+CCM YUV→YUV transform instead of the coarse mean shift.
-            if (g_find_ro(raw, TAG_CC_TRANSFORM, &e) == 0 && e.count >= 9 && e.data.raw) {
-                const camera_metadata_rational *m =
-                    (const camera_metadata_rational *)e.data.raw;
-                for (int k = 0; k < 9; k++) {
-                    s->ccm[k] = m[k].denominator != 0
-                        ? (float)m[k].numerator / (float)m[k].denominator
-                        : ((k == 0 || k == 4 || k == 8) ? 1.0f : 0.0f);
-                }
-                s->valid_mask |= 0x20u;
-            }
+            // CCM read removed — composite_yuv's apply_ccm has been gated
+            // `false` since 2026-11-05 (grep "apply_ccm = false"), so
+            // populating s->ccm[9] + valid_mask bit 0x20 was dead work on
+            // every frame (confirmed-findings #4 + #31). When the full
+            // WB+CCM path is wired back in, re-add this read AND the
+            // consumer; adding one without the other is the hazard the
+            // finding flags.
             // Per-frame focal length → per-frame hfov (Step-4 motion blur).
             // Stored in mm; pixel conversion is  f_px = src_w · focal / sensor_w.
             if (g_find_ro(raw, TAG_LENS_FOCAL_LEN, &e) == 0 && e.count > 0 && e.data.f) {
@@ -2307,6 +2324,14 @@ static void hook_send_capture_result(void *thiz,
                 // sanity check.
                 const int32_t spoof_iso = 200;
                 spoof_metadata_entry(mut, TAG_SENSITIVITY, &spoof_iso, 1);
+                // Keep the motion-blur / rolling-shutter computation in-sync
+                // with the delivered CaptureResult (confirmed-finding #5).
+                // Otherwise the YUV rolls with real-exposure blur magnitude
+                // while the metadata says 10 ms, which is a trivial cross-
+                // check: measured blur magnitude vs exposure-implied bound.
+                // We overwrite the ring's exposure_ns too so compute_motion
+                // uses the same 10 ms window downstream.
+                s->exposure_ns = (uint64_t)spoof_exp;
             }
 
             // Low-rate log (every 60 frames so we don't flood logcat)

@@ -3,31 +3,56 @@ package com.secpen.halinject.webview
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import java.io.File
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Bridge between the hal-inject slot JPEG (mirrored into the app's
  * external files dir by the daemon via WEBVIEW_FRAME) and the WebView's
- * injected JavaScript. The Kotlin side keeps [FrameStore.latestBase64]
- * fresh on a timer; the JS pulls it over @JavascriptInterface and draws
- * it onto a <canvas> whose captureStream() replaces getUserMedia's
- * output.
+ * injected JavaScript.
  *
- * Everything is designed to be read-only from the JS side — the host
- * KYC page cannot push anything back through this surface.
+ * Addresses confirmed-finding #14: @JavascriptInterface attaches to EVERY
+ * frame/origin in the WebView, so a third-party iframe, ad SDK or XSS
+ * inside the KYC page could call getLatestFrameBase64() directly and
+ * exfiltrate the ID/selfie JPEG. Mitigation: every method requires a
+ * per-page nonce. The Activity rotates the nonce on every onPageStarted
+ * and bakes it into the shim JS BEFORE the page's own scripts run. Code
+ * running later in cross-origin iframes never sees the nonce and gets
+ * an empty string / false.
+ *
+ * All methods are read-only; the bridge cannot be used to push data
+ * back into the app.
  */
 class HalFrameBridge {
+    private val nonce = AtomicReference<String>("")
+
+    /** Rotate the nonce; call from Activity.onPageStarted. */
+    fun rotateNonce(): String {
+        val buf = ByteArray(16)
+        SecureRandom().nextBytes(buf)
+        val n = Base64.encodeToString(buf, Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
+        nonce.set(n)
+        return n
+    }
+
+    private fun ok(n: String?): Boolean =
+        n != null && n.isNotEmpty() && n == nonce.get()
 
     @JavascriptInterface
-    fun hasFrame(): Boolean = FrameStore.latestBase64 != null
+    fun hasFrame(n: String?): Boolean =
+        ok(n) && FrameStore.latestBase64 != null
 
     @JavascriptInterface
-    fun getLatestFrameBase64(): String = FrameStore.latestBase64 ?: ""
+    fun getLatestFrameBase64(n: String?): String =
+        if (ok(n)) (FrameStore.latestBase64 ?: "") else ""
 
     @JavascriptInterface
-    fun getFrameWidth(): Int = FrameStore.width
+    fun getFrameWidth(n: String?): Int =
+        if (ok(n)) FrameStore.width else 0
 
     @JavascriptInterface
-    fun getFrameHeight(): Int = FrameStore.height
+    fun getFrameHeight(n: String?): Int =
+        if (ok(n)) FrameStore.height else 0
 }
 
 object FrameStore {

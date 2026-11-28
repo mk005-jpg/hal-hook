@@ -17,3 +17,6 @@
 1438	1723	8174866911624168	libcam_hook.so	39ab920137ce1250
 8	1147	8174874263787588	CMakeFiles/cam_hook.dir/libcam_hook.cpp.o	cc74efa0db3f0fbb
 1148	1693	8174874269292310	libcam_hook.so	39ab920137ce1250
+39	605	8175601093925810	CMakeFiles/cam_hook.dir/jpeg_rescale.cpp.o	d03c5dc8738a0948
+22	1483	8175601102676645	CMakeFiles/cam_hook.dir/libcam_hook.cpp.o	cc74efa0db3f0fbb
+1484	1779	8175601105687401	libcam_hook.so	39ab920137ce1250
