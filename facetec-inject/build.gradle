@@ -1,0 +1,51 @@
+// LSPosed/Xposed module — hooks FaceTec SDK result accessors inside a KYC
+// host app (Wise, Starling, C24 etc.) and replaces the captured ID-scan
+// frames with the hal-inject prepared slot JPEGs, with strict validation so
+// malformed replacements fall back to the original SDK result (never crash
+// the SDK with "RuntimeException: 0").
+//
+// The hal-inject HAL hook already injects camera frames at the dmabuf level
+// so FaceTec's Camera2 ImageReader sees our content. This LSPosed module
+// catches the case where FaceTec's internal compressed-base64 bundle gets
+// mangled by residual real-camera data between the HAL overwrite and the
+// SDK's compression pass — a known Wise failure mode where document KYC
+// passes but the transition to selfie liveness crashes with a FaceTec
+// internal error.
+
+plugins {
+    id 'com.android.application'        // LSPosed modules ship as installable APKs
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.secpen.facetecinject'
+    compileSdk 34
+    defaultConfig {
+        applicationId "com.secpen.facetecinject"
+        minSdk 28                    // FaceTec supports >= API 24; hal-inject targets 31+
+        targetSdk 34
+        versionCode 1
+        versionName "0.1.0"
+    }
+    buildTypes {
+        release {
+            minifyEnabled false       // XposedBridge resolves methods by string literal
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    buildFeatures { buildConfig true }
+}
+
+dependencies {
+    // Xposed API — compileOnly because the LSPosed framework provides it at
+    // runtime (bundled in the module loader). api:82 is the broadest-compat
+    // version: works with every mainstream LSPosed/EdXposed release.
+    compileOnly 'de.robv.android.xposed:api:82'
+}

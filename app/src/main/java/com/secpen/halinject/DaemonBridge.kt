@@ -87,6 +87,14 @@ class DaemonBridge {
     fun setBlobRes(w: Int, h: Int): Boolean =
         send("SET_BLOB_RES ${w.coerceAtLeast(0)} ${h.coerceAtLeast(0)}").startsWith("OK")
 
+    // Delete all prepared injection media so the next Export starts clean.
+    // Preserves ctrl_* / daemon.sock / libcam_hook.so so the hook stays loaded.
+    // Returns the response message (e.g. "OK wiped 12 files") or null on error.
+    fun wipeCache(): String? {
+        val r = send("WIPE_CACHE")
+        return if (r.startsWith("OK")) r.trim() else null
+    }
+
     // Synchronous snapshot: asks the hook to dump the next PRE-composite real
     // YUV frame (via /data/local/tmp/hal_inject/snap_yuv trigger), then the
     // daemon (root) copies the file to `dstPath` with mode 0644 so the app

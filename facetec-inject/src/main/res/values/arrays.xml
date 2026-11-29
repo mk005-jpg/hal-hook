@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Default-enabled scope list. LSPosed Manager shows these as preselected
+         targets; the user can add/remove via UI. Keep this short and typed
+         (one line per host) — adding packages without explicit evidence of the
+         FaceTec SDK present is wasted hook work and risk. -->
+    <string-array name="xposed_scope">
+        <item>com.transferwise.android</item>  <!-- Wise -->
+        <item>com.starlingbank.android</item>  <!-- Starling -->
+        <item>com.raisin.app</item>            <!-- Raisin -->
+    </string-array>
+</resources>

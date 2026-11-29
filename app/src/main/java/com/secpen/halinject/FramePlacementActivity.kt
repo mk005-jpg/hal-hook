@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.graphics.*
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.*
@@ -61,7 +63,11 @@ class FramePlacementActivity : Activity() {
     private var cropRadiusPct = 3.71f
     private var captureNoisePct = 100   // BLOB still sensor-noise strength %; 0 = off
     private var contentPadPct   = 0     // Content-PAD strength %; defeats FaceTec/IDnow "digital screen" detector. 0 = off.
-    private var compositeMode   = true  // true = region compositor; false = full-screen overwrite
+    private var yuvMinWidth     = 640   // ctrl_yuv — min YUV stream width the hook injects on. 0 = YUV off. BLOB inject is unaffected.
+    // compositeMode: true = inject at the USER'S placement region (with all
+    // realism passes); false = inject the WHOLE frame (same realism passes,
+    // region=(0.5,0.5,1,1)). ctrl_composite stays ON in both cases.
+    private var compositeMode   = true  // toggle via GUI button
     private lateinit var captureFillBtn: Button
 
     // CAPTURE output resolution (the still JPEG written into the BLOB). 1920×1080 is the
@@ -303,7 +309,11 @@ class FramePlacementActivity : Activity() {
                     intArrayOf(4080, 3072),                       // alt sensor max
                     intArrayOf(1920, 1080), intArrayOf(1280, 720),
                     intArrayOf(2560, 1440), intArrayOf(1080, 1920),
-                    intArrayOf(2048, 2048), intArrayOf(3024, 3024))
+                    intArrayOf(1920, 1920),                       // extra mid-range square
+                    intArrayOf(2048, 2048), intArrayOf(3024, 3024),
+                    intArrayOf(4032, 4032),                       // largest square (matches sensor wide axis)
+                    intArrayOf(4032, 1962),                       // ultra-wide / document-scanner ratio ~2.05:1
+                    intArrayOf(640, 480))                        // low-res preview / auto-capture gate testing
                 val i = steps.indexOfFirst { it[0] == outW && it[1] == outH }
                 val n = steps[(if (i < 0) 0 else i + 1) % steps.size]
                 outW = n[0]; outH = n[1]
@@ -334,9 +344,82 @@ class FramePlacementActivity : Activity() {
             }
             layoutParams = LinearLayout.LayoutParams(0, -2, 0.5f).apply { setMargins(2, 0, 2, 4) }
         }
+        // YUV min-width toggle — which preview stream widths the hook injects on.
+        // 0 disables YUV inject entirely (BLOB inject still runs); 640 is the
+        // Pixel 7a default; 1280 narrows to only the full-preview stream when
+        // a KYC opens multiple YUV streams and we want to skip the small ones
+        // (e.g. a VGA face-detect pipe that would otherwise get overlaid too).
+        val yuvBtn = Button(this).apply {
+            text = yuvLabel()
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#00695c"))
+            setOnClickListener {
+                val steps = intArrayOf(640, 1280, 960, 1920, 0)
+                val i = steps.indexOf(yuvMinWidth)
+                yuvMinWidth = steps[(if (i < 0) 0 else i + 1) % steps.size]
+                text = yuvLabel()
+                Thread { bridge.setYuvWidth(yuvMinWidth) }.start()
+                tvStatus.text = if (yuvMinWidth == 0)
+                    "YUV inject: OFF (BLOB inject still runs)"
+                    else "YUV inject: streams >= ${yuvMinWidth}px wide"
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 0.7f).apply { setMargins(2, 0, 2, 4) }
+        }
+        // Mode toggle — "Region" paints the user's Place-Frame rect; "Full"
+        // paints the whole sensor. Both run the same compositor realism
+        // vectors (PRNU, shot noise, specular, motion blur, rolling shutter,
+        // WB/CCM, content-PAD). Full is useful for KYCs that key on the
+        // ENTIRE sensor frame (background/foreground together).
+        val modeBtn = Button(this).apply {
+            text = modeLabel()
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#1565c0"))
+            setOnClickListener {
+                compositeMode = !compositeMode
+                text = modeLabel()
+                Thread {
+                    bridge.setComposite(true)   // compositor + realism ALWAYS on
+                    if (!compositeMode) {
+                        // Full mode — force region to cover the whole sensor.
+                        // sample_ambient_outside's whole-frame fallback keeps
+                        // the vectors meaningful (sampling the real pre-overwrite
+                        // dst for ambient/PRNU/σ).
+                        bridge.setRegion(0.5f, 0.5f, 1.0f, 1.0f)
+                    } else {
+                        // Region mode — restore the user's placement from the
+                        // Place-Frame rect (same mapping as exportAndSend).
+                        pushUserRegion()
+                    }
+                }.start()
+                tvStatus.text = if (compositeMode)
+                    "Mode: Region (PRNU + noise + specular + PAD, painted at your placement)"
+                    else "Mode: Full image (same realism vectors applied across the entire sensor frame)"
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 0.9f).apply { setMargins(2, 0, 2, 4) }
+        }
+        // Wipe injection cache — deletes frame_<slot>.*, real_yuv.*, snap_yuv,
+        // dump_*, stats.json. Preserves ctrl_*, daemon.sock, libcam_hook.so
+        // so the hook stays loaded. Use when prior exports/snaps are stale
+        // and you want a clean slate without re-arming.
+        val wipeBtn = Button(this).apply {
+            text = "Wipe"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#c62828"))
+            setOnClickListener {
+                tvStatus.text = "Wiping injection cache…"
+                Thread {
+                    val resp = bridge.wipeCache()
+                    safeUi { tvStatus.text = resp ?: "Wipe failed — daemon down?" }
+                }.start()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 0.6f).apply { setMargins(2, 0, 2, 4) }
+        }
         lockResRow.addView(lockBtn)
         lockResRow.addView(resBtn)
         lockResRow.addView(autoBtn)
+        lockResRow.addView(yuvBtn)
+        lockResRow.addView(modeBtn)
+        lockResRow.addView(wipeBtn)
         root.addView(lockResRow, LinearLayout.LayoutParams(-1, -2))
 
         // Row 3a: name a target profile and save the current capture dimensions under it.
@@ -372,6 +455,20 @@ class FramePlacementActivity : Activity() {
             override fun onNothingSelected(p: AdapterView<*>) {}
         }
         targetLoadRow.addView(targetSpinner, LinearLayout.LayoutParams(0, -2, 1f))
+        // Explicit Load button — re-applies the current spinner selection.
+        // Useful when the spinner's auto-select got suppressed (e.g. right
+        // after Save, when we don't want saving to immediately reload), OR
+        // when the user wants to re-apply a profile without changing images
+        // in the slot they currently see.
+        addBtn(targetLoadRow, "Load") {
+            val n = targetSpinner.selectedItem as? String
+            if (n == null || n == "— target —") {
+                tvStatus.text = "Pick a profile from the list first"
+            } else {
+                loadTarget(n)
+                targetNameField.setText(n)
+            }
+        }
         addBtn(targetLoadRow, "Del")  { deleteSelectedTarget() }
         root.addView(targetLoadRow, LinearLayout.LayoutParams(-1, -2))
         refreshTargetSpinner()
@@ -434,6 +531,40 @@ class FramePlacementActivity : Activity() {
         } else if (requestCode == REQ_CAM) {
             tvStatus.text = "CAMERA denied — backdrop will be stale or black"
         }
+    }
+
+    // Vol-UP long-press ⇒ toggle id slot. (vol-down was previously handling
+    // this but many KYC/camera apps intercept vol-down as a hardware shutter,
+    // so our long-press never fires there. Vol-up is almost universally free.)
+    // Semantics: on first DOWN stamp time; while held SWALLOW the key
+    // (suppresses volume UI + stream change); on UP measure the hold — if
+    // ≥ VOL_HOLD_MS, toggle idfront ↔ idback and push to daemon.
+    private var volHoldStartMs = 0L
+    private val VOL_HOLD_MS = 1000L
+    private val VOL_HOLD_KEY = KeyEvent.KEYCODE_VOLUME_UP
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == VOL_HOLD_KEY) {
+            if (event.repeatCount == 0) volHoldStartMs = SystemClock.uptimeMillis()
+            // Consume so the system doesn't change volume mid-hold.
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == VOL_HOLD_KEY) {
+            val start = volHoldStartMs
+            volHoldStartMs = 0L
+            val held = if (start > 0L) SystemClock.uptimeMillis() - start else 0L
+            if (held >= VOL_HOLD_MS) {
+                val next = if (slot == "idfront") "idback" else "idfront"
+                switchSlot(next)
+                tvStatus.text = "Slot → $next (vol-up held ${held} ms)"
+            }
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     private fun addBtn(parent: LinearLayout, label: String, action: () -> Unit) {
@@ -703,49 +834,36 @@ class FramePlacementActivity : Activity() {
                 }
 
                 // Doc destination rect inside the capture canvas.
-                val blobDst: RectF = if (squareMode) {
-                    // myTU square-center: the IdvImagePipeline crop is
-                    //   inset = 3.5% per side  →  survival area = 93% of
-                    //   min(W,H). We draw the doc inside an inner square
-                    //   smaller than that so myTU's final tile shows the
-                    //   whole ID with a small background frame around it.
-                    // captureFillPct controls the size (100% = fills 86% of
-                    // the canvas, leaving a 7% safety margin inside the
-                    // 3.5% trim). ID aspect preserved by letterbox-fit of
-                    // a square-max rect to the document aspect.
-                    val fill = (captureFillPct / 100f).coerceIn(0.4f, 0.95f)
-                    val side = capW * 0.86f * fill
-                    val docSrc = snapFlash ?: docSnap
-                    val da = docSrc.width.toFloat() / docSrc.height
-                    val dw: Float; val dh: Float
-                    if (da >= 1f) { dw = side; dh = side / da }
-                    else          { dh = side; dw = side * da }
-                    val cx = capW / 2f; val cy = capH / 2f
-                    RectF(cx - dw / 2f, cy - dh / 2f, cx + dw / 2f, cy + dh / 2f)
-                } else {
-                    // Normal: map user's Place-Frame placement through the
-                    // SAME visual stage they placed against on-screen onto the
-                    // capture canvas. Priority must match stageAspect above:
-                    // guide > bg > full view. Previous `backdrop != null → guide`
-                    // check fell through to full view whenever only a bg (no guide)
-                    // was loaded, so placement normalized against the WRONG rect
-                    // and shifted on export.
-                    val stage: RectF = when {
-                        snapGuide != null -> frameCanvas.getGuideViewRect()
-                        snapBg    != null -> frameCanvas.getBackgroundViewRect()
-                        else              -> RectF(0f, 0f, frameCanvas.width.toFloat(), frameCanvas.height.toFloat())
-                    }
+                //
+                // USER-INTENT PRIORITY: previously we normalized the placement
+                // through a letterboxed "stage" (guide/bg rect on the view) then
+                // re-letterboxed it onto `stageRect` in the capture canvas. If
+                // the user's view aspect differed from the capture aspect, the
+                // mapping effectively ran through a small sub-rect in the middle
+                // of the canvas and user drags barely moved the output ("I'm
+                // moving in app and capture doesn't move"). Fix: map the user's
+                // placement 1:1 against the FULL view → FULL capture canvas.
+                // The backdrop still gets letterboxed via stageRect (so the real
+                // scene doesn't stretch) but the DOC follows exactly where the
+                // user dragged it. If the user picks a capture aspect that
+                // mismatches their view, the doc shape may distort — matches
+                // what they see on-screen in Place Frame.
+                val blobDst: RectF = run {
+                    val cw = frameCanvas.width.toFloat()
+                    val ch = frameCanvas.height.toFloat()
                     val vr = frameCanvas.getDocRect()
-                    val nx0 = ((vr.left   - stage.left) / stage.width() ).coerceIn(0f, 1f)
-                    val ny0 = ((vr.top    - stage.top)  / stage.height()).coerceIn(0f, 1f)
-                    val nx1 = ((vr.right  - stage.left) / stage.width() ).coerceIn(0f, 1f)
-                    val ny1 = ((vr.bottom - stage.top)  / stage.height()).coerceIn(0f, 1f)
-                    RectF(
-                        stageRect.left + nx0 * stageRect.width(),
-                        stageRect.top  + ny0 * stageRect.height(),
-                        stageRect.left + nx1 * stageRect.width(),
-                        stageRect.top  + ny1 * stageRect.height()
-                    )
+                    if (cw <= 0f || ch <= 0f || vr.isEmpty) {
+                        // Degenerate layout — fall back to centered cover-fit.
+                        val s = capW * 0.8f
+                        val cx = capW / 2f; val cy = capH / 2f
+                        RectF(cx - s / 2f, cy - s / 2f, cx + s / 2f, cy + s / 2f)
+                    } else {
+                        val nx0 = (vr.left   / cw).coerceIn(0f, 1f)
+                        val ny0 = (vr.top    / ch).coerceIn(0f, 1f)
+                        val nx1 = (vr.right  / cw).coerceIn(0f, 1f)
+                        val ny1 = (vr.bottom / ch).coerceIn(0f, 1f)
+                        RectF(nx0 * capW, ny0 * capH, nx1 * capW, ny1 * capH)
+                    }
                 }
 
                 val captureComposite = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888)
@@ -816,9 +934,7 @@ class FramePlacementActivity : Activity() {
                 // previewComposite aliases docSnap — recycled in finally.
                 captureComposite.recycle()
 
-                // Daemon defaults ctrl_composite=0 (bit-identical to the legacy
-                // build). Flip to ON here so our YUV + BLOB injection actually
-                // runs through the region compositor + all realism passes.
+                // Push the user's live compositor mode.
                 bridge.setComposite(compositeMode)
                 // Content-PAD is a hook-side flag; the Export is a natural
                 // place to re-push it in case the daemon/hook was restarted
@@ -831,7 +947,9 @@ class FramePlacementActivity : Activity() {
                 // Ensure the YUV (document/liveness) injection path is enabled —
                 // KYC streams are YUV_420_888, so without this a placed ID would
                 // never be injected. Idempotent; no hook reload (that's START).
-                bridge.setYuvWidth(640)
+                // Use the user's live YUV-threshold choice so the YUV button
+                // actually takes effect on the next capture (was hard-coded 640).
+                bridge.setYuvWidth(yuvMinWidth)
                 // Dynamic region: convert the user's Place-Frame placement into the
                 // hook's ctrl_region so the ID lands at the EXACT position they picked
                 // (each KYC wants a different guide rectangle). The canvas the user
@@ -945,6 +1063,8 @@ class FramePlacementActivity : Activity() {
             .put("capRot", captureRot).put("preRot", rotDeg)
             .put("outW", outW).put("outH", outH)
             .put("cropRadius", cropRadiusPct.toDouble())   // JSONObject has no put(String, float)
+            .put("yuvMinWidth", yuvMinWidth)
+            .put("compositeMode", compositeMode)
             .put("contentPad", contentPadPct)
             .put("lock", if (::frameCanvas.isInitialized) frameCanvas.lockAspect else true)
         val vw = if (::frameCanvas.isInitialized) frameCanvas.width.toFloat() else 0f
@@ -976,6 +1096,8 @@ class FramePlacementActivity : Activity() {
         outH            = o.optInt("outH",   outH)
         cropRadiusPct   = o.optDouble("cropRadius", cropRadiusPct.toDouble()).toFloat()
         contentPadPct   = o.optInt("contentPad", contentPadPct)
+        yuvMinWidth     = o.optInt("yuvMinWidth", yuvMinWidth)
+        compositeMode   = o.optBoolean("compositeMode", compositeMode)
         frameCanvas.lockAspect = o.optBoolean("lock", frameCanvas.lockAspect)
         val slotJson = o.optJSONObject("slots") ?: JSONObject()
         val vw = frameCanvas.width.toFloat(); val vh = frameCanvas.height.toFloat()
@@ -1029,41 +1151,131 @@ class FramePlacementActivity : Activity() {
         targetSpinner.post { suppressSpinner = false }
     }
 
+    // Dir where a profile's loaded bitmaps live, one subdir per profile.
+    // JPEGs so saves round-trip through standard decode without alpha drift.
+    private fun profileDir(name: String): File =
+        File(cacheDir, "profile_${name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
+
+    private fun profileFile(name: String, kind: String): File =
+        File(profileDir(name), "${kind}.jpg")
+
     private fun saveTarget(name: String) {
         val o = JSONObject()
+            // Capture config
             .put("fill", captureFillPct).put("capRot", captureRot).put("preRot", rotDeg).put("noise", captureNoisePct)
             .put("outW", outW).put("outH", outH).put("lock", frameCanvas.lockAspect)
-        // Record where the media was placed (normalised to the canvas) → red guide on load.
+            // Realism + hook controls
+            .put("cropRadius", cropRadiusPct.toDouble())
+            .put("contentPad", contentPadPct)
+            .put("yuvMinWidth", yuvMinWidth)
+            .put("compositeMode", compositeMode)
+            // Which slot was active when the user saved — restored on load.
+            .put("slot", slot)
+        // Record the ACTUAL placement rect (not just the dashed guide): this
+        // becomes the new docRect on load, so the placement comes back exactly.
         val r = frameCanvas.getDocRect()
         val vw = frameCanvas.width.toFloat(); val vh = frameCanvas.height.toFloat()
         if (vw > 0f && vh > 0f && !r.isEmpty) {
             o.put("gl", r.left / vw).put("gt", r.top / vh)
                 .put("gr", r.right / vw).put("gb", r.bottom / vh)
         }
+        // Dump the four loaded bitmaps as JPEGs into a profile-specific dir.
+        // Null bitmaps clear any previous copy, so a profile saved without a
+        // flash/background loads cleanly even if the SAME profile previously
+        // had one.
+        val dir = profileDir(name)
+        dir.mkdirs()
+        saveBitmapToProfile(dir, "doc",   frameCanvas.docBmp)
+        saveBitmapToProfile(dir, "bg",    frameCanvas.backgroundBmp)
+        saveBitmapToProfile(dir, "flash", frameCanvas.flashBmp)
+        saveBitmapToProfile(dir, "guide", frameCanvas.guideBmp)
         val names = targetNames().toMutableSet().apply { add(name) }
         prefs.edit().putString("t:$name", o.toString()).putStringSet("names", names).apply()
+    }
+
+    private fun saveBitmapToProfile(dir: File, kind: String, bmp: Bitmap?) {
+        val f = File(dir, "$kind.jpg")
+        if (bmp == null) { if (f.exists()) f.delete(); return }
+        try { FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) } }
+        catch (_: Throwable) {}
     }
 
     private fun loadTarget(name: String) {
         val s = prefs.getString("t:$name", null) ?: return
         val o = JSONObject(s)
-        captureFillPct = o.optInt("fill", captureFillPct)
-        captureNoisePct = o.optInt("noise", captureNoisePct)
-        captureRot     = o.optInt("capRot", captureRot)
-        rotDeg         = o.optInt("preRot", rotDeg)
-        outW           = o.optInt("outW", outW)
-        outH           = o.optInt("outH", outH)
+        // Non-image state first — scalars are cheap and give useful feedback
+        // even if the bitmap decode step later fails on an OOM.
+        captureFillPct  = o.optInt("fill",   captureFillPct)
+        captureNoisePct = o.optInt("noise",  captureNoisePct)
+        captureRot      = o.optInt("capRot", captureRot)
+        rotDeg          = o.optInt("preRot", rotDeg)
+        outW            = o.optInt("outW",   outW)
+        outH            = o.optInt("outH",   outH)
+        cropRadiusPct   = o.optDouble("cropRadius", cropRadiusPct.toDouble()).toFloat()
+        contentPadPct   = o.optInt("contentPad",  contentPadPct)
+        yuvMinWidth     = o.optInt("yuvMinWidth", yuvMinWidth)
+        compositeMode   = o.optBoolean("compositeMode", compositeMode)
         frameCanvas.lockAspect = o.optBoolean("lock", frameCanvas.lockAspect)
-        updateControlLabels()
-        // Red placement guide: where the media sat when this target was saved.
+        // Push the hook-side knobs the daemon cares about right away.
+        Thread {
+            try {
+                bridge.setBlobRes(outW, outH)
+                bridge.setContentPad(contentPadPct)
+                bridge.setYuvWidth(yuvMinWidth)
+                bridge.setComposite(compositeMode)
+            } catch (_: Throwable) {}
+        }.start()
+        // Switch to the saved slot BEFORE loading bitmaps, so the current
+        // slot's state is preserved and the new bitmaps land on the intended slot.
+        val savedSlot = o.optString("slot", slot)
+        if (savedSlot != slot && slots.containsKey(savedSlot)) switchSlot(savedSlot)
+        // Images (OOM-safe decode shared with session persistence).
+        val docF   = profileFile(name, "doc")
+        val bgF    = profileFile(name, "bg")
+        val flashF = profileFile(name, "flash")
+        val guideF = profileFile(name, "guide")
+        val newDoc   = safeDecodeSessionFile(docF,   maxDim = 3072)
+        val newBg    = safeDecodeSessionFile(bgF,    maxDim = 2048)
+        val newFlash = safeDecodeSessionFile(flashF, maxDim = 3072)
+        val newGuide = safeDecodeSessionFile(guideF, maxDim = 2048)
+        // Swap into the live canvas using the existing restoreState helper so
+        // the FrameCanvas handles cropMode reset + docLocked flag.
+        val oldDoc   = frameCanvas.docBmp
+        val oldBg    = frameCanvas.backgroundBmp
+        val oldFlash = frameCanvas.flashBmp
+        val oldGuide = frameCanvas.guideBmp
+        frameCanvas.restoreState(newDoc, newBg, newFlash, rect = null)
+        if (newGuide != null) frameCanvas.setGuide(newGuide) else frameCanvas.clearGuide()
+        // Recycle previous bitmaps AFTER the swap so onDraw never sees a
+        // recycled pointer (same pattern as resetSlot).
+        if (oldDoc   != null && oldDoc   != newDoc)   oldDoc.recycle()
+        if (oldBg    != null && oldBg    != newBg)    oldBg.recycle()
+        if (oldFlash != null && oldFlash != newFlash) oldFlash.recycle()
+        if (oldGuide != null && oldGuide != newGuide) oldGuide.recycle()
+        // Persisted placement rect — reapply as docRect, not as a dashed guide.
         val vw = frameCanvas.width.toFloat(); val vh = frameCanvas.height.toFloat()
-        frameCanvas.guideRect = if (o.has("gl") && vw > 0f && vh > 0f)
-            RectF(o.optDouble("gl").toFloat() * vw, o.optDouble("gt").toFloat() * vh,
-                  o.optDouble("gr").toFloat() * vw, o.optDouble("gb").toFloat() * vh)
-            else null
+        if (o.has("gl") && vw > 0f && vh > 0f) {
+            val placed = RectF(o.optDouble("gl").toFloat() * vw,
+                               o.optDouble("gt").toFloat() * vh,
+                               o.optDouble("gr").toFloat() * vw,
+                               o.optDouble("gb").toFloat() * vh)
+            if (newDoc != null) {
+                frameCanvas.restoreState(newDoc, newBg, newFlash, rect = placed)
+            }
+            // Mirror as the dashed red "saved placement" guide as before.
+            frameCanvas.guideRect = placed
+        } else {
+            frameCanvas.guideRect = null
+        }
+        frameCanvas.docRadiusPct = cropRadiusPct
         frameCanvas.invalidate()
-        tvStatus.text = "Target '$name': fill ${captureFillPct}%, cap ${captureRot}°, " +
-            "prev ${rotDeg}°, ${outW}×${outH} — red outline = saved placement"
+        updateControlLabels()
+        val imgs = listOfNotNull(
+            newDoc?.let { "doc ${it.width}×${it.height}" },
+            newBg?.let { "bg" }, newFlash?.let { "flash" }, newGuide?.let { "guide" }
+        ).joinToString(", ")
+        tvStatus.text = "Loaded profile '$name' (${if (imgs.isEmpty()) "no images" else imgs})" +
+            " — fill ${captureFillPct}%, ${outW}×${outH}, YUV ${if (yuvMinWidth > 0) "≥$yuvMinWidth" else "off"}"
     }
 
     private fun deleteSelectedTarget() {
@@ -1071,15 +1283,45 @@ class FramePlacementActivity : Activity() {
         if (n == null || n == "— target —") { tvStatus.text = "Pick a target to delete"; return }
         val names = targetNames().toMutableSet().apply { remove(n) }
         prefs.edit().remove("t:$n").putStringSet("names", names).apply()
+        // Wipe any saved images so re-saving under the same name doesn't
+        // reload stale bitmaps.
+        try {
+            val d = profileDir(n)
+            if (d.isDirectory) d.listFiles()?.forEach { it.delete() }
+            d.delete()
+        } catch (_: Throwable) {}
         refreshTargetSpinner()
-        tvStatus.text = "Deleted target '$n'"
+        tvStatus.text = "Deleted profile '$n' (+ its images)"
     }
 
     private fun saveTargetFromField() {
-        val n = targetNameField.text.toString().trim()
-        if (n.isEmpty()) { tvStatus.text = "Type a target name, then Save"; return }
-        saveTarget(n); refreshTargetSpinner(n)
-        tvStatus.text = "Saved target '$n' (fill ${captureFillPct}%, ${outW}×${outH})"
+        val raw = targetNameField.text?.toString() ?: ""
+        val n = raw.trim()
+        android.util.Log.d("halinject", "saveTargetFromField name=${n.length}:'$n' slot=$slot")
+        if (n.isEmpty()) {
+            tvStatus.text = "Save: name is empty — type a profile name first"
+            return
+        }
+        try {
+            saveTarget(n)
+            refreshTargetSpinner(n)
+            // Confirm the save actually hit disk by reading it back.
+            val back = prefs.getString("t:$n", null)
+            val namesNow = prefs.getStringSet("names", emptySet()) ?: emptySet()
+            if (back == null || !namesNow.contains(n)) {
+                tvStatus.text = "Save '$n' DIDN'T persist (pref keys: ${prefs.all.keys.take(5)})"
+                android.util.Log.e("halinject",
+                    "saveTarget succeeded but prefs missing key: back=${back != null} names=$namesNow")
+            } else {
+                val dir = profileDir(n)
+                val imgs = dir.listFiles()?.filter { it.isFile }?.map { it.name } ?: emptyList()
+                tvStatus.text = "Saved profile '$n' — fill ${captureFillPct}%, ${outW}×${outH}" +
+                        (if (imgs.isNotEmpty()) ", imgs: ${imgs.joinToString(",")}" else ", no imgs")
+            }
+        } catch (t: Throwable) {
+            android.util.Log.e("halinject", "saveTarget threw", t)
+            tvStatus.text = "Save '$n' FAILED: ${t.javaClass.simpleName}: ${t.message}"
+        }
     }
 
     private fun updateControlLabels() {
@@ -1092,6 +1334,31 @@ class FramePlacementActivity : Activity() {
 
     private fun resLabel(): String =
         if (outW <= 0 || outH <= 0) "Res: AUTO" else "Res: ${outW}×${outH}"
+
+    private fun yuvLabel(): String =
+        if (yuvMinWidth <= 0) "YUV: off" else "YUV: ≥${yuvMinWidth}"
+
+    private fun modeLabel(): String =
+        if (compositeMode) "Mode: Region" else "Mode: Full"
+
+    // Push the user's current Place-Frame placement to ctrl_region. Same math
+    // as the Export flow (display→sensor, 90° CW for Pixel 7a). Safe to call
+    // from any thread — bridge.setRegion is a single daemon RPC.
+    private fun pushUserRegion() {
+        val cw = frameCanvas.width.toFloat()
+        val ch = frameCanvas.height.toFloat()
+        if (cw <= 0f || ch <= 0f) return
+        val vr = frameCanvas.getDocRect()
+        if (vr.isEmpty) return
+        val dcx = ((vr.left + vr.right)  * 0.5f) / cw
+        val dcy = ((vr.top  + vr.bottom) * 0.5f) / ch
+        val dw  = vr.width()  / cw
+        val dh  = vr.height() / ch
+        bridge.setRegion((1f - dcy).coerceIn(0.02f, 0.98f),
+                         dcx.coerceIn(0.02f, 0.98f),
+                         dh.coerceIn(0.1f, 0.98f),
+                         dw.coerceIn(0.1f, 0.98f))
+    }
 
     // Crop a full photo down to just the card: first tap shows the whole photo with a crop
     // box; second tap replaces the Document with the cropped card, so the capture-resize
