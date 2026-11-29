@@ -11,8 +11,7 @@ import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
 import android.widget.*
-import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AlertDialog
+import android.app.AlertDialog
 import androidx.core.app.ActivityCompat
 import androidx.exifinterface.media.ExifInterface
 import org.json.JSONObject
@@ -22,7 +21,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-class FramePlacementActivity : AppCompatActivity() {
+class FramePlacementActivity : Activity() {
 
     private companion object {
         const val REQ_BG    = 2001
@@ -62,6 +61,7 @@ class FramePlacementActivity : AppCompatActivity() {
     private var cropRadiusPct = 3.71f
     private var captureNoisePct = 100   // BLOB still sensor-noise strength %; 0 = off
     private var contentPadPct   = 0     // Content-PAD strength %; defeats FaceTec/IDnow "digital screen" detector. 0 = off.
+    private var compositeMode   = true  // true = region compositor; false = full-screen overwrite
     private lateinit var captureFillBtn: Button
 
     // CAPTURE output resolution (the still JPEG written into the BLOB). 1920×1080 is the
@@ -145,6 +145,19 @@ class FramePlacementActivity : AppCompatActivity() {
         addBtn(btnRow, "Flash")      { pick(REQ_FLASH) }
         addBtn(btnRow, "Save Crop")  { saveCropToFile() }
         addBtn(btnRow, "Export ▶")   { exportAndSend() }
+        val btnComposite = Button(this).apply {
+            text = "Composite: ON"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#6a1b9a"))
+            setOnClickListener {
+                compositeMode = !compositeMode
+                text = "Composite: ${if (compositeMode) "ON" else "OFF"}"
+                bridge.setComposite(compositeMode)
+                tvStatus.text = "Composite mode: ${if (compositeMode) "ON (region)" else "OFF (full screen)"}"
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(2, 4, 2, 4) }
+        }
+        btnRow.addView(btnComposite)
         root.addView(btnRow, LinearLayout.LayoutParams(-1, -2))
 
         // Second button row — KYC guide + clear (full-screen alignment overlay).
@@ -806,7 +819,7 @@ class FramePlacementActivity : AppCompatActivity() {
                 // Daemon defaults ctrl_composite=0 (bit-identical to the legacy
                 // build). Flip to ON here so our YUV + BLOB injection actually
                 // runs through the region compositor + all realism passes.
-                bridge.setComposite(true)
+                bridge.setComposite(compositeMode)
                 // Content-PAD is a hook-side flag; the Export is a natural
                 // place to re-push it in case the daemon/hook was restarted
                 // since the user last cycled the button.

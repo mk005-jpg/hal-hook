@@ -12,7 +12,6 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
-import androidx.appcompat.app.AppCompatActivity
 import java.io.File
 
 // Target apps — all 8 KYC targets (informational only; injection applies to
@@ -30,7 +29,7 @@ private val TARGETS = listOf(
 
 private const val REQ_IMAGE = 1001
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
 
     private val bridge = DaemonBridge()
     private val handler = Handler(Looper.getMainLooper())
@@ -124,7 +123,10 @@ class MainActivity : AppCompatActivity() {
         val btnPlaceFrame = button("Place Frame (Advanced)") {
             startActivity(Intent(this, FramePlacementActivity::class.java))
         }
-        root.addView(card(ivPreview, tvImagePath, btnPick, btnPlaceFrame))
+        val btnWebView = button("Open WebView Bridge") {
+            startActivity(Intent(this, WebViewActivity::class.java))
+        }
+        root.addView(card(ivPreview, tvImagePath, btnPick, btnPlaceFrame, btnWebView))
 
         // YUV (back-camera video / liveness) injection control.
         // BLOB still-capture is always injected; YUV must be opted in because

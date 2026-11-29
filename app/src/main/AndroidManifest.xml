@@ -10,11 +10,12 @@
          Without this, the backdrop in the composed BLOB is whatever stale
          frame the hook had cached from the last app that used the camera. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
         android:label="HAL Inject"
-        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:requestLegacyExternalStorage="true">
 
         <activity
@@ -29,5 +30,9 @@
         <activity
             android:name=".FramePlacementActivity"
             android:exported="false" />
+
+        <activity
+            android:name=".WebViewActivity"
+            android:exported="true" />
     </application>
 </manifest>
