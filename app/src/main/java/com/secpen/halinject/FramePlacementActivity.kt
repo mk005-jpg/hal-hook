@@ -358,26 +358,23 @@ class FramePlacementActivity : AppCompatActivity() {
             }
             layoutParams = LinearLayout.LayoutParams(0, -2, 0.7f).apply { setMargins(2, 0, 2, 4) }
         }
-        // Mode toggle — BOTH modes honour the Place-Frame rect; what
-        // changes is what sits OUTSIDE the rect:
+        // Mode toggle — two distinct behaviours:
         //
         //   Comp (compositeMode = true, ctrl_full = 0):
-        //     Doc painted at your placement; feather OUT to the real
-        //     scene around it — real-camera pixels bleed through
-        //     everywhere outside R. Use when you want the KYC to still
-        //     see a real scene + ID (what a phone actually sees).
+        //     Doc painted inside the user's Place-Frame rect, aspect
+        //     inscribed inside that rect. Feather OUT to the REAL scene
+        //     around it — real-camera pixels bleed through everywhere
+        //     outside R. Use when you want the KYC to see a real scene
+        //     plus a positioned ID.
         //
         //   Full (compositeMode = false, ctrl_full = 1):
-        //     Doc painted at your placement; outside R is an ambient-
-        //     sampled synthetic pad (no real-scene pixels anywhere in
-        //     the output frame). Use when the KYC checks the WHOLE
-        //     frame for synthetic content (uniform scene plate), or
-        //     when the real scene behind the camera would give you
-        //     away.
-        //
-        // Pre-change bug: Full forced ctrl_region to (0.5,0.5,1,1)
-        // which made the Place-Frame rect meaningless and tripped the
-        // hook's "c<0.98" parser so nothing injected at all.
+        //     Doc fills the WHOLE sensor frame (region = 0.5,0.5,1,1).
+        //     Hook letterbox-inscribes the source aspect inside the
+        //     frame so the ID is NEVER cropped; the letterbox bars get
+        //     an ambient-sampled synthetic pad. Place-Frame rect is
+        //     ignored in this mode. Use when the ID must be as large as
+        //     possible and the real scene behind the phone would give
+        //     you away.
         val modeBtn = Button(this).apply {
             text = modeLabel()
             setTextColor(Color.WHITE)
@@ -389,16 +386,19 @@ class FramePlacementActivity : AppCompatActivity() {
                 Thread {
                     // Compositor + realism vectors ALWAYS on in both modes.
                     bridge.setComposite(true)
-                    // The hook's new ctrl_full flag decides outside-R
-                    // behavior; ctrl_region stays at the user's placement
-                    // in BOTH modes so the rect-aware math (feather, PRNU
-                    // seed, content-PAD pos_rng) still works.
                     bridge.setFull(!compositeMode)
-                    pushUserRegion()
+                    if (!compositeMode) {
+                        // Full: whole-sensor region. Hook inscribes source
+                        // aspect inside the frame, pads the letterbox bars.
+                        bridge.setRegion(0.5f, 0.5f, 1f, 1f)
+                    } else {
+                        // Comp: user's Place-Frame placement.
+                        pushUserRegion()
+                    }
                 }.start()
                 tvStatus.text = if (compositeMode)
-                    "Mode: Comp — doc at your rect, REAL scene bleeds through outside"
-                    else "Mode: Full — doc at your rect, synthetic ambient pad outside (no real pixels)"
+                    "Mode: Comp — doc at your Place-Frame rect, REAL scene bleeds through outside"
+                    else "Mode: Full — doc fills the whole frame uncropped, ambient pad in letterbox bars"
             }
             layoutParams = LinearLayout.LayoutParams(0, -2, 0.9f).apply { setMargins(2, 0, 2, 4) }
         }
@@ -924,14 +924,11 @@ class FramePlacementActivity : AppCompatActivity() {
                     // Comp mode: real-scene plate around the doc rect.
                     _cv.drawBitmap(backdrop, null, stageRect, Paint(Paint.FILTER_BITMAP_FLAG))
                 } else if (!compositeMode) {
-                    // Full mode: synthetic ambient pad — sample a mean
-                    // colour from blobSrc's top + bottom edges (same
-                    // approach the hook's YUV Full-pad uses: it reads
-                    // from the live sensor pre-overwrite, we read from
-                    // the doc image we're about to paint, because we
-                    // don't have the sensor plane here on the app side).
-                    val pad = sampleEdgeColor(blobSrc)
-                    _cv.drawColor(pad)
+                    // Full mode: ambient pad fills the WHOLE frame; the
+                    // doc paint below inscribes source into the whole
+                    // frame too (Full-mode fittedBlobDst override just
+                    // below). No real-scene passthrough anywhere.
+                    _cv.drawColor(sampleEdgeColor(blobSrc))
                 } else {
                     // Comp mode but no backdrop (never captured one) —
                     // fall back to ambient pad so the frame isn't black.
@@ -945,20 +942,26 @@ class FramePlacementActivity : AppCompatActivity() {
                 // was drawn just above — matches what the hook paints as
                 // "letterbox pixels == real scene outside the inscribed
                 // source rect".
+                // In Full mode the doc fills the whole frame uncropped
+                // (letterbox-inscribed inside the capture canvas, ambient
+                // pad in the bars). In Comp mode it inscribes inside the
+                // user's Place-Frame rect.
+                val fitTarget: RectF = if (compositeMode) blobDst
+                                       else RectF(0f, 0f, capW.toFloat(), capH.toFloat())
                 val fittedBlobDst: RectF = run {
                     val srcW = blobSrc.width.toFloat()
                     val srcH = blobSrc.height.toFloat()
-                    if (srcW <= 0f || srcH <= 0f) blobDst
+                    if (srcW <= 0f || srcH <= 0f) fitTarget
                     else {
-                        val dw = blobDst.width()
-                        val dh = blobDst.height()
+                        val dw = fitTarget.width()
+                        val dh = fitTarget.height()
                         val sa = srcW / srcH
                         val da = dw / dh
                         val fw: Float; val fh: Float
                         if (sa > da) { fw = dw;       fh = dw / sa }
                         else         { fh = dh;       fw = dh * sa }
-                        val cx = (blobDst.left + blobDst.right)  * 0.5f
-                        val cy = (blobDst.top  + blobDst.bottom) * 0.5f
+                        val cx = (fitTarget.left + fitTarget.right)  * 0.5f
+                        val cy = (fitTarget.top  + fitTarget.bottom) * 0.5f
                         RectF(cx - fw / 2f, cy - fh / 2f, cx + fw / 2f, cy + fh / 2f)
                     }
                 }
@@ -1023,16 +1026,17 @@ class FramePlacementActivity : AppCompatActivity() {
                 // previewComposite aliases docSnap — recycled in finally.
                 captureComposite.recycle()
 
-                // Push the user's live compositor mode. Both "Region" and
                 // Both modes keep ctrl_composite=1 so the realism vectors
-                // (PRNU, noise, specular, motion blur, rolling shutter,
-                // PAD, WB/CCM) run; the ctrl_full flag decides whether
-                // outside-R is real scene (Comp) or an ambient pad (Full).
-                // Both honour the user's Place-Frame rect — the previous
-                // setRegion(0.5,0.5,1,1) override was the bug the user was
-                // asking about.
+                // run; ctrl_full + ctrl_region switch between:
+                //   Comp: ctrl_region = user's Place-Frame rect, outside = real scene
+                //   Full: ctrl_region = whole frame, source inscribed uncropped,
+                //         letterbox bars filled with ambient pad.
+                // ctrl_region was pushed up-top from the Place-Frame rect; in
+                // Full we overwrite it here with the whole-sensor box so the
+                // letterbox-inscribe math in composite_yuv kicks in.
                 bridge.setComposite(true)
                 bridge.setFull(!compositeMode)
+                if (!compositeMode) bridge.setRegion(0.5f, 0.5f, 1f, 1f)
                 // Content-PAD is a hook-side flag; the Export is a natural
                 // place to re-push it in case the daemon/hook was restarted
                 // since the user last cycled the button.
@@ -1345,13 +1349,13 @@ class FramePlacementActivity : AppCompatActivity() {
                 bridge.setBlobRes(outW, outH)
                 bridge.setContentPad(contentPadPct)
                 bridge.setYuvWidth(yuvMinWidth)
-                // Both modes keep ctrl_composite=1; ctrl_full selects
-                // Comp (real-scene passthrough outside R) vs Full
-                // (ambient-pad fill). User's placement is honoured in
-                // either case — pushUserRegion() runs after loadTarget
-                // sets up the FrameCanvas from the saved rect.
+                // Comp: inject at the saved Place-Frame rect (via
+                // pushUserRegion later in the load path). Full: force
+                // whole-sensor region here so the hook letterbox-inscribes
+                // the source uncropped.
                 bridge.setComposite(true)
                 bridge.setFull(!compositeMode)
+                if (!compositeMode) bridge.setRegion(0.5f, 0.5f, 1f, 1f)
                 bridge.setNoise(yuvNoisePct)
                 bridge.setMetaSpoof(metaSpoofOn)
             } catch (_: Throwable) {}
