@@ -43,6 +43,7 @@
 #define CTRL_CONTENT_PAD CTRL_DIR "/ctrl_content_pad" // content-PAD strength %; absent/"0"=off. Defeats FaceTec/IDnow "digital screen" detectors by adding paper-fibre micro-texture + sparse laminate specular pinpoints to the injected region. Harmless when the target isn't an IDScan SDK — just a very faint grain.
 #define CTRL_META_SPOOF  CTRL_DIR "/ctrl_meta_spoof"  // "1" = overwrite SENSOR_EXPOSURE_TIME + SENSOR_SENSITIVITY in each capture result with fixed scene-consistent values; absent/"0" = pass-through real values. Timestamp is NEVER spoofed — altering it breaks AE / imu-window correlation downstream.
 #define CTRL_COMPOSITE CTRL_DIR "/ctrl_composite" // Step-1 compositor: "1"=region composite, else legacy full-overwrite
+#define CTRL_FULL   CTRL_DIR "/ctrl_full"  // "1" = Full mode: paint doc at user's ctrl_region but FILL outside R with an ambient-sampled pad (no real-scene passthrough). "0" / absent = Composite: feather OUT into the real scene around R.
 #define CTRL_DUMP   CTRL_DIR "/ctrl_dump"  // integer: dump that many POST-composite NV21 frames to CTRL_DIR/dump_<n>.{nv21,dim}, decrement each dump
 #define CTRL_SNAP   CTRL_DIR "/snap_yuv"   // "1" = snap next PRE-composite real YUV frame to CTRL_DIR/real_yuv.{nv21,dim}, reset to "0" after save
 #define REAL_YUV    CTRL_DIR "/real_yuv.nv21"
@@ -1162,6 +1163,20 @@ static void dump_dst(const uint8_t *dst, int w, int h, int stride, int seq) {
     }
 }
 
+// True when ctrl_full == "1". Changes the composite_yuv behavior OUTSIDE
+// the placement rect: Composite feathers back into the real scene; Full
+// paints a synthetic ambient-pad fill, so no real-scene pixels survive
+// anywhere in the output frame. Both modes honour the user's Place-Frame
+// rect for WHERE the document sits.
+static int full_mode_enabled() {
+    char b[4] = {};
+    int fd = open(CTRL_FULL, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t r = read(fd, b, 1);
+    close(fd);
+    return (r > 0 && b[0] == '1') ? 1 : 0;
+}
+
 static int composite_enabled() {
     char b[4] = {};
     int fd = open(CTRL_COMPOSITE, O_RDONLY);
@@ -1844,8 +1859,58 @@ static void composite_yuv(void *dst,
 
     struct timespec _ts_pre; clock_gettime(CLOCK_MONOTONIC, &_ts_pre);
 
+    // Full-mode pad fill: overwrite the ENTIRE Y+UV plane with an ambient-
+    // matched synthetic pad before painting the doc inside R. The doc R
+    // loop below then overwrites that pad inside the rect, and the alpha
+    // feather at the rect boundary blends INTO this pad (not into real
+    // scene). Net effect: outside R shows a flat ambient Y + mean UV
+    // tinted with shot noise — reads as "scene plate the Pixel ISP would
+    // emit for this lighting", no real-scene passthrough anywhere.
+    // Composite mode leaves dst untouched so the feather still blends
+    // INTO the real pixels (original behaviour).
+    const bool do_full = full_mode_enabled() != 0;
+    if (do_full) {
+        int pad_y = (int)amb.mean_Y;
+        if (pad_y < 0) pad_y = 0; if (pad_y > 255) pad_y = 255;
+        // amb.mean_first / mean_second are the interleaved-chroma bytes
+        // in the NATIVE plane order (first=V+second=U on NV21,
+        // first=U+second=V on NV12). Write them in that same order below
+        // so the pad lives in the same chroma format as the surrounding
+        // stream — no byte-swap even if yuv_fmt flips later.
+        int pad_c1 = (int)amb.mean_first;
+        int pad_c2 = (int)amb.mean_second;
+        if (pad_c1 < 0) pad_c1 = 0; if (pad_c1 > 255) pad_c1 = 255;
+        if (pad_c2 < 0) pad_c2 = 0; if (pad_c2 > 255) pad_c2 = 255;
+        // Shot noise σ based on the ambient Y value — use the same lut
+        // index we use for real fill below so the texture matches.
+        float pad_sig = sig_lut[(unsigned)pad_y];
+        uint32_t pad_rng = 0xc1a5c0deu ^ (uint32_t)dst_w
+                         ^ ((uint32_t)g_inject_count << 3);
+        if (!pad_rng) pad_rng = 1;
+        for (int y = 0; y < dst_h; y++) {
+            uint8_t *drow = dy + (size_t)y * dst_stride;
+            for (int x = 0; x < dst_w; x++)
+                drow[x] = (uint8_t)clamp255(pad_y + nz(pad_rng, pad_sig));
+        }
+        // Chroma plane — half-res, interleaved. Sampled means are already
+        // in the correct native order, so no NV21/NV12 branch needed.
+        int ch_h = dst_h / 2;
+        int ch_w = dst_w / 2;
+        for (int y = 0; y < ch_h; y++) {
+            uint8_t *crow = dvu + (size_t)y * dst_stride;
+            for (int x = 0; x < ch_w; x++) {
+                int cn1 = nz(pad_rng, pad_sig * 0.4f);
+                int cn2 = nz(pad_rng, pad_sig * 0.4f);
+                crow[x * 2]     = (uint8_t)clamp255(pad_c1 + cn1);
+                crow[x * 2 + 1] = (uint8_t)clamp255(pad_c2 + cn2);
+            }
+        }
+    }
+
     // LUMA — iterate doc rect only; alpha-feather near rect edges; read dst
-    // for the real-side of the blend (dst still has the real frame here).
+    // for the real-side of the blend (dst still has the real frame here,
+    // UNLESS full-mode just filled it with ambient pad — same math,
+    // either way the "outside-R real side of the blend" is well-defined).
     // RECT-LOCAL mapping: source spans rect fully regardless of rect position.
     // When N_taps > 1 each output pixel averages N source samples along the
     // motion vector — the directional blur that matches real exposure.

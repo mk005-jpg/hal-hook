@@ -58,6 +58,7 @@
 #define CTRL_FMT     "/data/local/tmp/hal_inject/ctrl_fmt"    // "nv21"(default)/"nv12"
 #define CTRL_REGION  "/data/local/tmp/hal_inject/ctrl_region" // "cx cy [w h|size]" normalized; app sets this from Place-Frame placement
 #define CTRL_COMPOSITE "/data/local/tmp/hal_inject/ctrl_composite" // "1"=Step-1 region composite (ON by default), else legacy full-overwrite
+#define CTRL_FULL      "/data/local/tmp/hal_inject/ctrl_full"      // "1" = Full mode: outside-R is an ambient-pad fill (no real scene); "0"/absent = Composite: feather OUT into real scene.
 #define CTRL_META_SPOOF "/data/local/tmp/hal_inject/ctrl_meta_spoof" // "1" = rewrite SENSOR_EXPOSURE_TIME + SENSOR_SENSITIVITY per CaptureResult; absent/"0" = passthrough. Hook reads this each frame.
 #define CTRL_NOISE   "/data/local/tmp/hal_inject/ctrl_noise"  // Hook-side YUV PRNU-match strength %, 0..200; separate from captureNoisePct which bakes into BLOB.
 #define BPF_OBJ      "/data/local/tmp/hal_inject/cam_track.bpf.o"
@@ -528,6 +529,21 @@ static void handle_client(int cfd) {
             write_file(CTRL_COMPOSITE, v.c_str());
         } else {
             resp = "ERROR invalid composite flag\n";
+        }
+
+    } else if (cmd_is("SET_FULL")) {
+        // SET_FULL 0|1 — Full vs Composite. Both honour the user's
+        // Place-Frame rect; what changes is what sits OUTSIDE the rect:
+        //   Composite (0): feather back to the REAL scene — real-camera
+        //                  pixels bleed through everywhere outside R.
+        //   Full      (1): fill outside R with an ambient-sampled synthetic
+        //                  pad — no real-scene pixels anywhere in the
+        //                  output frame.
+        std::string v = cmd.substr(9);
+        if (v == "0" || v == "1") {
+            write_file(CTRL_FULL, v.c_str());
+        } else {
+            resp = "ERROR invalid full flag\n";
         }
 
     } else if (cmd_is("SET_BLOB_RES")) {

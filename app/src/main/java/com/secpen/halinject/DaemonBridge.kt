@@ -81,6 +81,16 @@ class DaemonBridge {
     fun setComposite(on: Boolean): Boolean =
         send("SET_COMPOSITE ${if (on) 1 else 0}").startsWith("OK")
 
+    // Full vs Composite — both honour the user's Place-Frame rect.
+    //   setFull(false) → feather OUT to real scene around the doc rect
+    //                    (real camera pixels passthrough outside).
+    //   setFull(true)  → fill outside the rect with an ambient-matched
+    //                    synthetic pad (no real-scene pixels anywhere).
+    // Orthogonal to setComposite(true) — ctrl_composite must be on for
+    // either behaviour to engage; ctrl_full flips which one runs.
+    fun setFull(on: Boolean): Boolean =
+        send("SET_FULL ${if (on) 1 else 0}").startsWith("OK")
+
     // Content-PAD (physical-document anti-spoof defense): paper-fibre texture
     // + sparse laminate specular pinpoints on the injected ID region. Defeats
     // FaceTec IDScan / IDnow "likely digital screen" detectors. 0 = off,

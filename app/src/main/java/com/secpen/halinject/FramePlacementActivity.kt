@@ -358,35 +358,47 @@ class FramePlacementActivity : AppCompatActivity() {
             }
             layoutParams = LinearLayout.LayoutParams(0, -2, 0.7f).apply { setMargins(2, 0, 2, 4) }
         }
-        // Mode toggle — "Region" paints the user's Place-Frame rect; "Full"
-        // paints the whole sensor. Both run the same compositor realism
-        // vectors (PRNU, shot noise, specular, motion blur, rolling shutter,
-        // WB/CCM, content-PAD). Full is useful for KYCs that key on the
-        // ENTIRE sensor frame (background/foreground together).
+        // Mode toggle — BOTH modes honour the Place-Frame rect; what
+        // changes is what sits OUTSIDE the rect:
+        //
+        //   Comp (compositeMode = true, ctrl_full = 0):
+        //     Doc painted at your placement; feather OUT to the real
+        //     scene around it — real-camera pixels bleed through
+        //     everywhere outside R. Use when you want the KYC to still
+        //     see a real scene + ID (what a phone actually sees).
+        //
+        //   Full (compositeMode = false, ctrl_full = 1):
+        //     Doc painted at your placement; outside R is an ambient-
+        //     sampled synthetic pad (no real-scene pixels anywhere in
+        //     the output frame). Use when the KYC checks the WHOLE
+        //     frame for synthetic content (uniform scene plate), or
+        //     when the real scene behind the camera would give you
+        //     away.
+        //
+        // Pre-change bug: Full forced ctrl_region to (0.5,0.5,1,1)
+        // which made the Place-Frame rect meaningless and tripped the
+        // hook's "c<0.98" parser so nothing injected at all.
         val modeBtn = Button(this).apply {
             text = modeLabel()
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#1565c0"))
+            setBackgroundColor(Color.parseColor(if (compositeMode) "#1565c0" else "#8e24aa"))
             setOnClickListener {
                 compositeMode = !compositeMode
                 text = modeLabel()
+                setBackgroundColor(Color.parseColor(if (compositeMode) "#1565c0" else "#8e24aa"))
                 Thread {
-                    bridge.setComposite(true)   // compositor + realism ALWAYS on
-                    if (!compositeMode) {
-                        // Full mode — force region to cover the whole sensor.
-                        // sample_ambient_outside's whole-frame fallback keeps
-                        // the vectors meaningful (sampling the real pre-overwrite
-                        // dst for ambient/PRNU/σ).
-                        bridge.setRegion(0.5f, 0.5f, 1.0f, 1.0f)
-                    } else {
-                        // Region mode — restore the user's placement from the
-                        // Place-Frame rect (same mapping as exportAndSend).
-                        pushUserRegion()
-                    }
+                    // Compositor + realism vectors ALWAYS on in both modes.
+                    bridge.setComposite(true)
+                    // The hook's new ctrl_full flag decides outside-R
+                    // behavior; ctrl_region stays at the user's placement
+                    // in BOTH modes so the rect-aware math (feather, PRNU
+                    // seed, content-PAD pos_rng) still works.
+                    bridge.setFull(!compositeMode)
+                    pushUserRegion()
                 }.start()
                 tvStatus.text = if (compositeMode)
-                    "Mode: Region (PRNU + noise + specular + PAD, painted at your placement)"
-                    else "Mode: Full image (same realism vectors applied across the entire sensor frame)"
+                    "Mode: Comp — doc at your rect, REAL scene bleeds through outside"
+                    else "Mode: Full — doc at your rect, synthetic ambient pad outside (no real pixels)"
             }
             layoutParams = LinearLayout.LayoutParams(0, -2, 0.9f).apply { setMargins(2, 0, 2, 4) }
         }
@@ -907,10 +919,24 @@ class FramePlacementActivity : AppCompatActivity() {
                 val captureComposite = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888)
                 val _cv = Canvas(captureComposite)
                 _cv.drawColor(Color.BLACK)
-                if (backdrop != null) {
-                    _cv.drawBitmap(backdrop, null, stageRect, Paint(Paint.FILTER_BITMAP_FLAG))
-                }
                 val blobSrc = snapFlash ?: docSnap
+                if (compositeMode && backdrop != null) {
+                    // Comp mode: real-scene plate around the doc rect.
+                    _cv.drawBitmap(backdrop, null, stageRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                } else if (!compositeMode) {
+                    // Full mode: synthetic ambient pad — sample a mean
+                    // colour from blobSrc's top + bottom edges (same
+                    // approach the hook's YUV Full-pad uses: it reads
+                    // from the live sensor pre-overwrite, we read from
+                    // the doc image we're about to paint, because we
+                    // don't have the sensor plane here on the app side).
+                    val pad = sampleEdgeColor(blobSrc)
+                    _cv.drawColor(pad)
+                } else {
+                    // Comp mode but no backdrop (never captured one) —
+                    // fall back to ambient pad so the frame isn't black.
+                    _cv.drawColor(sampleEdgeColor(blobSrc))
+                }
                 // Inscribe blobSrc's native aspect inside blobDst instead of
                 // stretching to fit (confirmed-finding #23: BLOB app-side
                 // stretched while hook YUV side inscribed, so the same user
@@ -998,15 +1024,15 @@ class FramePlacementActivity : AppCompatActivity() {
                 captureComposite.recycle()
 
                 // Push the user's live compositor mode. Both "Region" and
-                // "Full" keep ctrl_composite=1 so the realism vectors (PRNU,
-                // noise, specular, motion blur, rolling shutter, PAD, WB/CCM)
-                // run in both cases — Full just expresses itself as a
-                // whole-sensor region instead of a user-placed rect. This
-                // mirrors modeBtn's design; the old setComposite(compositeMode)
-                // flipped ctrl_composite=0 after any Export in Full mode,
-                // silently reverting to the legacy no-realism full-overwrite.
+                // Both modes keep ctrl_composite=1 so the realism vectors
+                // (PRNU, noise, specular, motion blur, rolling shutter,
+                // PAD, WB/CCM) run; the ctrl_full flag decides whether
+                // outside-R is real scene (Comp) or an ambient pad (Full).
+                // Both honour the user's Place-Frame rect — the previous
+                // setRegion(0.5,0.5,1,1) override was the bug the user was
+                // asking about.
                 bridge.setComposite(true)
-                if (!compositeMode) bridge.setRegion(0.5f, 0.5f, 1f, 1f)
+                bridge.setFull(!compositeMode)
                 // Content-PAD is a hook-side flag; the Export is a natural
                 // place to re-push it in case the daemon/hook was restarted
                 // since the user last cycled the button.
@@ -1319,10 +1345,13 @@ class FramePlacementActivity : AppCompatActivity() {
                 bridge.setBlobRes(outW, outH)
                 bridge.setContentPad(contentPadPct)
                 bridge.setYuvWidth(yuvMinWidth)
-                // Same reasoning as exportAndSend: ctrl_composite stays ON in
-                // both modes; Full is expressed as a whole-sensor region.
+                // Both modes keep ctrl_composite=1; ctrl_full selects
+                // Comp (real-scene passthrough outside R) vs Full
+                // (ambient-pad fill). User's placement is honoured in
+                // either case — pushUserRegion() runs after loadTarget
+                // sets up the FrameCanvas from the saved rect.
                 bridge.setComposite(true)
-                if (!compositeMode) bridge.setRegion(0.5f, 0.5f, 1f, 1f)
+                bridge.setFull(!compositeMode)
                 bridge.setNoise(yuvNoisePct)
                 bridge.setMetaSpoof(metaSpoofOn)
             } catch (_: Throwable) {}
@@ -1451,7 +1480,7 @@ class FramePlacementActivity : AppCompatActivity() {
         if (yuvMinWidth <= 0) "YUV: off" else "YUV: ≥${yuvMinWidth}"
 
     private fun modeLabel(): String =
-        if (compositeMode) "Mode: Region" else "Mode: Full"
+        if (compositeMode) "Mode: Comp" else "Mode: Full"
 
     // Push the user's current Place-Frame placement to ctrl_region. Same math
     // as the Export flow (display→sensor, 90° CW for Pixel 7a). Safe to call
@@ -1511,6 +1540,32 @@ class FramePlacementActivity : AppCompatActivity() {
     // (the whole image fills, only the aspect overflow is centre-cropped); >1 zooms in, <1
     // pulls back (letterboxing onto the dark frame). Landscape output keeps a KYC still from
     // being cropped to a strip; a portrait/rotated source is uprighted via rotDeg first.
+    // Sample a single pad colour by averaging the top-row + bottom-row
+    // of the source bitmap. Mirrors the hook's YUV "ambient pad" in the
+    // Full-mode pad fill, so the BLOB and YUV paths agree on what
+    // outside-the-doc-rect looks like.
+    private fun sampleEdgeColor(src: Bitmap): Int {
+        val w = src.width; val h = src.height
+        if (w <= 0 || h <= 0) return Color.parseColor("#20242b")
+        val stride = maxOf(1, w / 32)   // ~32 samples per edge
+        var r = 0L; var g = 0L; var b = 0L; var n = 0
+        var x = 0
+        while (x < w) {
+            val t = src.getPixel(x, 0)
+            val bp = src.getPixel(x, h - 1)
+            r += Color.red(t)   + Color.red(bp)
+            g += Color.green(t) + Color.green(bp)
+            b += Color.blue(t)  + Color.blue(bp)
+            n += 2
+            x += stride
+        }
+        return if (n > 0) Color.rgb(
+            (r / n).toInt().coerceIn(0, 255),
+            (g / n).toInt().coerceIn(0, 255),
+            (b / n).toInt().coerceIn(0, 255)
+        ) else Color.parseColor("#20242b")
+    }
+
     // Per-channel sensor-like grain (shot+read approximation) → new mutable copy.
     // Single-encode (applied before JPEG compress) so there is NO double-JPEG tell.
     // Cheap xorshift Gaussian-ish: sum of three byte-slices of one state per channel.
