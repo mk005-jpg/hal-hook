@@ -660,16 +660,29 @@ static void read_blob_res_override(int *ow, int *oh) {
 // non-zero), use that instead of stream_w/h — some SDKs reject mismatched
 // aspect even when dims are "right", and this lets the user force the one
 // the backend accepts.
-static void write_blob(int dmabuf_fd, const char *jpeg_path,
+// Returns true iff the dmabuf actually received bytes (confirmed-finding
+// #22). Callers upstream used to call bump_stats() unconditionally after
+// write_blob/write_yuv even on open()/fstat/mmap failure paths, so the
+// STATUS frames counter grew identically whether the hook was injecting
+// or silently no-oping every frame.
+static bool write_blob(int dmabuf_fd, const char *jpeg_path,
                        int stream_w, int stream_h) {
     size_t buf_size = dmabuf_size(dmabuf_fd);
-    if (buf_size == 0) { LOGW("write_blob: dmabuf_size=0 fd=%d", dmabuf_fd); return; }
+    if (buf_size == 0) { LOGW("write_blob: dmabuf_size=0 fd=%d", dmabuf_fd); return false; }
 
     // Pick target dims: user override > stream dims. Fall through to raw-copy
     // (legacy behaviour) only if both are zero AND stored JPEG fits.
+    // Partial overrides (confirmed-finding #32): if the user wrote
+    // "1920x0" or "0x3024", honour the specified axis and fill the other
+    // from the stream dim instead of throwing both away.
     int target_w = 0, target_h = 0;
     read_blob_res_override(&target_w, &target_h);
-    if (target_w <= 0 || target_h <= 0) { target_w = stream_w; target_h = stream_h; }
+    if (target_w <= 0 && target_h <= 0) {
+        target_w = stream_w; target_h = stream_h;
+    } else {
+        if (target_w <= 0) target_w = stream_w;
+        if (target_h <= 0) target_h = stream_h;
+    }
 
     uint8_t *enc = nullptr;
     size_t  enc_len = 0;
@@ -694,18 +707,19 @@ static void write_blob(int dmabuf_fd, const char *jpeg_path,
     // had no target dims at all.
     if (!enc) {
         int sfd = open(jpeg_path, O_RDONLY);
-        if (sfd < 0) { LOGW("write_blob: open(%s) failed: %s", jpeg_path, strerror(errno)); return; }
+        if (sfd < 0) { LOGW("write_blob: open(%s) failed: %s", jpeg_path, strerror(errno)); return false; }
         struct stat st;
         if (fstat(sfd, &st) != 0 || st.st_size <= 0) {
-            LOGW("write_blob: fstat/empty %s", jpeg_path); close(sfd); return;
+            LOGW("write_blob: fstat/empty %s", jpeg_path); close(sfd); return false;
         }
         src_len = (size_t)st.st_size;
         src = (uint8_t *)mmap(NULL, src_len, PROT_READ, MAP_PRIVATE, sfd, 0);
         close(sfd);
-        if (src == MAP_FAILED) { LOGW("write_blob: mmap src failed"); return; }
+        if (src == MAP_FAILED) { LOGW("write_blob: mmap src failed"); return false; }
         enc = src; enc_len = src_len; enc_owned = false;
     }
 
+    bool wrote = false;
     void *dst = mmap(NULL, buf_size, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf_fd, 0);
     if (dst != MAP_FAILED) {
         size_t copy = enc_len < buf_size ? enc_len : buf_size;
@@ -716,6 +730,7 @@ static void write_blob(int dmabuf_fd, const char *jpeg_path,
             tr->jpeg_size    = (uint32_t)copy;
         }
         munmap(dst, buf_size);
+        wrote = copy > 0;
         LOGD("write_blob OK: fd=%d jpeg_len=%zu buf_size=%zu copy=%zu path=%s target=%dx%d",
              dmabuf_fd, enc_len, buf_size, copy, jpeg_path, target_w, target_h);
     } else {
@@ -723,6 +738,7 @@ static void write_blob(int dmabuf_fd, const char *jpeg_path,
     }
     if (enc_owned) free(enc);
     if (src)       munmap(src, src_len);
+    return wrote;
 }
 
 // Recover the real Y row stride from the gralloc buffer handle's int fields.
@@ -878,7 +894,10 @@ static uint32_t g_session_rng          = 0;
 static int      g_session_luma_bias_q8 = 0;
 static float    g_session_spec_dx_bias = 0.f;
 static float    g_session_spec_dy_bias = 0.f;
-static uint32_t g_session_tilt_milli   = 0;
+// g_session_tilt_milli removed — was sampled but never applied in
+// composite_yuv (confirmed-finding #25). Re-add here AND the consumer
+// together if the per-session tilt vector is wanted; adding one without
+// the other is the hazard the finding flagged.
 
 static inline uint32_t xr32(uint32_t &s) {
     s ^= s << 13; s ^= s >> 17; s ^= s << 5;
@@ -893,10 +912,9 @@ static void init_session_jitter() {
     g_session_luma_bias_q8 = (int)(xr32(s) % 21u) - 10;
     g_session_spec_dx_bias = ((float)(xr32(s) % 41u) - 20.0f) / 100.f;
     g_session_spec_dy_bias = ((float)(xr32(s) % 41u) - 20.0f) / 100.f;
-    g_session_tilt_milli   = (uint32_t)(xr32(s) % 21u);
-    LOGD("session jitter: luma_bias_q8=%d spec_bias=(%.2f,%.2f) tilt_milli=%u",
+    LOGD("session jitter: luma_bias_q8=%d spec_bias=(%.2f,%.2f)",
          g_session_luma_bias_q8, g_session_spec_dx_bias,
-         g_session_spec_dy_bias, g_session_tilt_milli);
+         g_session_spec_dy_bias);
 }
 
 static void prnu_accumulate(const uint8_t *y, int w, int h, int stride) {
@@ -941,9 +959,12 @@ static void prnu_accumulate(const uint8_t *y, int w, int h, int stride) {
             g_prnu_map[k] = (int8_t)v;
         }
         LOGD("PRNU map built: %dx%d from %d frames", pw, ph, PRNU_TARGET);
-        // Fresh session boundary — re-seed per-session jitter so each new
-        // camera open produces a de-linked composite template downstream.
-        init_session_jitter();
+        // Note (confirmed-finding #38): used to re-seed init_session_jitter()
+        // here when PRNU finished accumulating, which teleported the
+        // per-session luma_bias / spec_bias mid-stream — visible as a
+        // "biases suddenly changed" edit point to a vendor logging frame
+        // telemetry. Seed is set ONCE at hook init (dlopen path at line
+        // ~2740) and held for the full session.
     }
 }
 
@@ -1245,8 +1266,14 @@ static void apply_content_pad(uint8_t *dy, uint32_t dst_stride,
     const int n_spec = (area * strength) / 800000;              // ~200 at 1600x1200 strength=100
     // Slow-drift seed: stable across frames for the same inject slot + region
     // geometry, but changes when the user swaps slot or moves the frame.
+    // Also XOR the active slot into the seed so idfront and idback
+    // (same region geometry, different document) get distinct pinpoint
+    // patterns. Without this, a vendor could match the fingerprint
+    // across the two ID uploads from the same session — confirmed-
+    // finding #35.
     uint32_t pos_rng = (uint32_t)(R.x0 ^ (R.x1 << 11) ^ (R.y0 << 7) ^ (R.y1 << 17))
-                     ^ 0xd2b74407u;
+                     ^ 0xd2b74407u
+                     ^ ((uint32_t)cam_slot() * 0x85ebca6bu);
     if (!pos_rng) pos_rng = 0xa5a5a5a5u;
     for (int i = 0; i < n_spec; i++) {
         // document-fixed base position
@@ -1616,6 +1643,14 @@ static void composite_yuv(void *dst,
     // real value never overrides correct spatial evidence.
     FrameMeta fm;
     bool have_meta = read_meta(frame_number, &fm);
+    // Flag silent no-metadata fallbacks (confirmed-finding #19). Without
+    // metadata the composite collapses to no-motion-blur + no-shear + no
+    // WB bias — cleaner than any real hand-held capture. Log once per
+    // ~300 frames so a vendor flag is traceable to this cause rather
+    // than invisible.
+    if (!have_meta && (frame_number % 300) == 0) {
+        LOGD("read_meta miss fn=%u — composite running clean (no blur/shear/WB)", frame_number);
+    }
 
     // ── NOTE: full WB+CCM forward application DISABLED ───────────────────
     // Experiment on 2026-11-05: applying Mat_RGB2YUV·CCM·diag_WB·Mat_YUV2RGB
@@ -1759,12 +1794,25 @@ static void composite_yuv(void *dst,
     int   spec_x0    = spec_active ? (int)(spec_cx - spec_a) : 0;
     int   spec_x1    = spec_active ? (int)(spec_cx + spec_a) + 1 : 0;
 
-    // Precompute per-Y shot-noise σ = lsig·SHOT_NOISE_SCALE·√(Y/128) so the
+    // Precompute per-Y shot-noise σ = sqrt(σ_read² + lsig²·SHOT·Y/128) so the
     // luma hot loop costs ONE float table read instead of 3 mults + 1 div.
+    // The read-noise floor σ_read (confirmed-finding #24) is the baseline
+    // sensor noise at Y=0 that the shot component alone misses; real CMOS
+    // reports σ(Y) = sqrt(σ_read² + k·Y), and our previous sig_lut[0] was
+    // exactly 0 → dark pixels came out NOISELESS which is a pretty clean
+    // injection tell. ~0.5 LSB at 100% strength matches Pixel 7a's actual
+    // read noise floor in mid-ISO (ISO 200ish).
     float sig_lut[256];
     {
         float sig_base = lsig * SHOT_NOISE_SCALE * (1.0f / 11.3137f);
-        for (int k = 0; k < 256; k++) sig_lut[k] = sig_base * (float)SQRT_LUT[k];
+        // scale the floor with the user's noise strength so turning noise
+        // OFF still leaves darks clean (zero * anything = zero).
+        float sig_read = lsig * 0.05f;   // ~0.5 LSB at nstr=100
+        float read_sq = sig_read * sig_read;
+        for (int k = 0; k < 256; k++) {
+            float shot = sig_base * (float)SQRT_LUT[k];
+            sig_lut[k] = __builtin_sqrtf(read_sq + shot * shot);
+        }
     }
 
     // ── Micro-movement (anti-static-detection) ─────────────────────────────
@@ -1851,8 +1899,18 @@ static void composite_yuv(void *dst,
             int yprnu   = apply_prnu_mult(yvign, x, y);
             int yclamp  = yprnu < 0 ? 0 : (yprnu > 255 ? 255 : yprnu);
             // Per-Y shot-noise σ from the precomputed LUT — one table read.
-            int ycomp   = clamp255(yprnu + nz(rng, sig_lut[yclamp]));
             int alpha   = feather_alpha(x, y, R);
+            // Scale composite noise by the feather weight (sqrt(α/256))
+            // so the edge's combined σ stays close to σ_real — straight
+            // α-blending of two INDEPENDENT noise samples added σ_comp²
+            // and σ_real² in quadrature at mid-feather, leaving a
+            // visible noise-variance dip at the rect boundary that's a
+            // cheap detection cue (confirmed-finding #37). The weight
+            // scaling makes the edge contribution fade out smoothly.
+            float nw    = alpha * (1.0f / 256.0f);
+            // sqrtf of a small-range value — hot loop, keep it cheap.
+            float nsig  = sig_lut[yclamp] * __builtin_sqrtf(nw);
+            int ycomp   = clamp255(yprnu + nz(rng, nsig));
             int yreal   = drow[x];
             drow[x] = (uint8_t)(((alpha * ycomp) + ((256 - alpha) * yreal)) >> 8);
         }
@@ -1999,29 +2057,29 @@ static void composite_yuv(void *dst,
 // NB: assumes NV21 chroma immediately follows luma at the same row stride — the
 // common gralloc layout (confirmed on this device); exotic per-plane padding is
 // not handled.
-static void write_yuv(int dmabuf_fd, uint32_t dst_w, uint32_t dst_h,
+static bool write_yuv(int dmabuf_fd, uint32_t dst_w, uint32_t dst_h,
                       uint32_t stride_hint, const char *nv21_path,
                       const char *dim_path, uint32_t frame_number) {
-    if (dst_w == 0 || dst_h == 0) return;
+    if (dst_w == 0 || dst_h == 0) return false;
 
     int sfd = open(nv21_path, O_RDONLY);
-    if (sfd < 0) return;
+    if (sfd < 0) return false;
     struct stat st;
-    if (fstat(sfd, &st) != 0 || st.st_size <= 0) { close(sfd); return; }
+    if (fstat(sfd, &st) != 0 || st.st_size <= 0) { close(sfd); return false; }
     size_t src_len = (size_t)st.st_size;
 
     void *src = mmap(NULL, src_len, PROT_READ, MAP_PRIVATE, sfd, 0);
     close(sfd);
-    if (src == MAP_FAILED) return;
+    if (src == MAP_FAILED) return false;
 
     uint32_t src_w = 0, src_h = 0;
     read_nv21_dim(dim_path, &src_w, &src_h);
     if (src_w == 0 || src_h == 0) { src_w = dst_w; src_h = dst_h; }
     // Bail if the file is too small for the claimed geometry (avoids OOB reads).
-    if ((size_t)src_w * src_h * 3 / 2 > src_len) { munmap(src, src_len); return; }
+    if ((size_t)src_w * src_h * 3 / 2 > src_len) { munmap(src, src_len); return false; }
 
     size_t buf_size = dmabuf_size(dmabuf_fd);
-    if (buf_size == 0) { munmap(src, src_len); return; }
+    if (buf_size == 0) { munmap(src, src_len); return false; }
 
     // Prefer the real gralloc row stride; fall back to a size estimate.
     uint32_t dst_stride = stride_hint;
@@ -2031,7 +2089,7 @@ static void write_yuv(int dmabuf_fd, uint32_t dst_w, uint32_t dst_h,
     }
 
     void *dst = mmap(NULL, buf_size, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf_fd, 0);
-    if (dst == MAP_FAILED) { munmap(src, src_len); return; }
+    if (dst == MAP_FAILED) { munmap(src, src_len); return false; }
 
     // Option-B snapshot: if the app flipped CTRL_SNAP to "1", save THIS
     // real YUV frame to disk BEFORE our composite overwrites it, then
@@ -2080,7 +2138,7 @@ static void write_yuv(int dmabuf_fd, uint32_t dst_w, uint32_t dst_h,
                       frame_number);
         munmap(dst, buf_size);
         munmap(src, src_len);
-        return;
+        return true;
     }
 
     const uint8_t *sy  = (const uint8_t *)src;
@@ -2123,6 +2181,7 @@ static void write_yuv(int dmabuf_fd, uint32_t dst_w, uint32_t dst_h,
     }
     munmap(dst, buf_size);
     munmap(src, src_len);
+    return true;
 }
 
 // ─── Hook replacement ─────────────────────────────────────────────────────
@@ -2176,13 +2235,14 @@ static int hook_return_buffer(void *thiz, const cam_stream_buf *buf,
         if (should_inject) {
             native_handle_t *nh = *buf->buffer;
             int dmabuf_fd = nh->data[0];
+            bool wrote = false;
             if (is_blob) {
-                write_blob(dmabuf_fd, slot_jpeg(), (int)s->width, (int)s->height);
+                wrote = write_blob(dmabuf_fd, slot_jpeg(), (int)s->width, (int)s->height);
             } else {
                 char yuvp[160], dimp[160];
                 slot_yuv_paths(yuvp, dimp, sizeof(yuvp));
                 uint32_t stride = gralloc_row_stride(nh, s->width, s->height);
-                write_yuv(dmabuf_fd, s->width, s->height, stride, yuvp, dimp, frameNum);
+                wrote = write_yuv(dmabuf_fd, s->width, s->height, stride, yuvp, dimp, frameNum);
                 // Diagnostic: log the injected slot/file + dims on every slot change
                 // and periodically, so we can see WHICH media is fed and at what rate
                 // (continuous => Jumio pulls a stream/clip; the path shows the slot).
@@ -2190,11 +2250,18 @@ static int hook_return_buffer(void *thiz, const cam_stream_buf *buf,
                 static unsigned yuv_ctr = 0;
                 yuv_ctr++;
                 if (strcmp(yuvp, last_yuv) != 0 || (yuv_ctr % 60) == 0) {
-                    LOGD("write_yuv #%u: %ux%u stride=%u path=%s", yuv_ctr, s->width, s->height, stride, yuvp);
+                    LOGD("write_yuv #%u: %ux%u stride=%u path=%s wrote=%d",
+                         yuv_ctr, s->width, s->height, stride, yuvp, wrote);
                     strncpy(last_yuv, yuvp, sizeof(last_yuv) - 1);
                 }
             }
-            bump_stats();
+            // Only bump the public frame counter when the dmabuf actually
+            // received new bytes (confirmed-finding #22). The old path
+            // counted every should_inject ENTRY regardless of open()=ENOENT
+            // / fstat empty / rescale AND raw-copy failure — so STATUS said
+            // "frames rising, active:true" while every real preview frame
+            // was still reaching the KYC untouched.
+            if (wrote) bump_stats();
         }
     }
 

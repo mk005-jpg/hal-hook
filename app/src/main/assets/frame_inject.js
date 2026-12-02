@@ -89,6 +89,48 @@
 
   var fakeStream = canvas.captureStream(30);
 
+  // Extract target dims from a MediaTrackConstraints object. Supports
+  // the three constraint shapes a KYC might use:
+  //   { width: 1920, height: 1080 }                (plain)
+  //   { width: { ideal: 1920 }, height: { ideal: 1080 } }
+  //   { width: { exact: 1920 }, height: { exact: 1080 } }
+  // (confirmed-finding #26: ignoring these made MediaStreamTrack.
+  // getSettings() report our fixed 1280×720 regardless of what the KYC
+  // requested, and applyConstraints({ exact: … }) threw
+  // OverconstrainedError.)
+  function pickDim(c) {
+    if (c == null) return null;
+    if (typeof c === 'number') return c;
+    if (typeof c !== 'object') return null;
+    if (typeof c.exact === 'number') return c.exact;
+    if (Array.isArray(c.exact) && c.exact.length) return c.exact[0];
+    if (typeof c.ideal === 'number') return c.ideal;
+    if (Array.isArray(c.ideal) && c.ideal.length) return c.ideal[0];
+    if (typeof c.max === 'number')   return c.max;
+    if (typeof c.min === 'number')   return c.min;
+    return null;
+  }
+
+  function streamFor(constraints) {
+    // Resize the canvas (and thus the captureStream's reported size) to
+    // match the requested dims, inside a sane envelope so a buggy KYC
+    // asking for 32K doesn't try to allocate a huge bitmap.
+    var reqW = pickDim(constraints && constraints.video && constraints.video.width);
+    var reqH = pickDim(constraints && constraints.video && constraints.video.height);
+    if (reqW && reqH) {
+      reqW = Math.max(240, Math.min(reqW, 4096)) | 0;
+      reqH = Math.max(240, Math.min(reqH, 4096)) | 0;
+      if (reqW !== W || reqH !== H) {
+        W = reqW; H = reqH;
+        canvas.width = W; canvas.height = H;
+        // Reset the cache so the next draw reblits at the new size.
+        cachedKey = ''; cachedImg = null;
+        ctx.fillStyle = '#222'; ctx.fillRect(0, 0, W, H);
+      }
+    }
+    return fakeStream;
+  }
+
   // Override getUserMedia. For audio-only requests, fall through to the
   // original so mic constraints still work.
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
@@ -96,7 +138,7 @@
     navigator.mediaDevices.getUserMedia = async function (constraints) {
       if (constraints && constraints.video) {
         console.log('[hal-inject] intercepted getUserMedia', constraints);
-        return fakeStream;
+        return streamFor(constraints);
       }
       return orig(constraints);
     };
@@ -104,7 +146,7 @@
   // Legacy API some older KYCs still probe.
   if (navigator.getUserMedia) {
     navigator.getUserMedia = function (c, ok /*, err*/) {
-      if (c && c.video) { ok(fakeStream); return; }
+      if (c && c.video) { ok(streamFor(c)); return; }
       ok(fakeStream);
     };
   }

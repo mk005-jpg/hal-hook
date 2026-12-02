@@ -432,6 +432,18 @@ static void handle_client(int cfd) {
         // A volume-down double-press also toggles this.
         std::string v = cmd.substr(9);
         if (v == "idfront" || v == "idback") {
+            // Warn if the slot's media hasn't been prepared yet
+            // (confirmed-finding #33): the toggle still takes effect
+            // (hook falls back to frame.* or plain passthrough), but
+            // the operator should know they're switching to an empty
+            // slot before they wonder why injection "stopped".
+            std::string jpg = std::string("/data/local/tmp/hal_inject/frame_") + v + ".jpg";
+            if (access(jpg.c_str(), R_OK) != 0) {
+                fprintf(stderr, "[daemon] SET_SLOT %s: no media yet "
+                                "(missing %s) — hook will fall back\n",
+                        v.c_str(), jpg.c_str());
+                resp = "OK empty-slot\n";
+            }
             write_file(CTRL_SLOT, v.c_str());
         } else {
             resp = "ERROR invalid slot\n";

@@ -45,3 +45,5 @@
 34	1645	8175601123532924	CMakeFiles/hal_inject_daemon.dir/jpeg_yuv.cpp.o	a5b6af1b23926a85
 21	2598	8175601133035050	CMakeFiles/hal_inject_daemon.dir/main.cpp.o	10dc5144b0d56b2e
 2598	2876	8175601135869110	hal_inject_daemon	6c6a51cff12433ab
+68	16193	8179402315097751	CMakeFiles/hal_inject_daemon.dir/main.cpp.o	10dc5144b0d56b2e
+16206	19793	8179402347749111	hal_inject_daemon	6c6a51cff12433ab
